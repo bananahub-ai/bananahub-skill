@@ -23,5 +23,6 @@ If a PR adds or edits a built-in template:
 
 - set frontmatter `license` explicitly
 - keep `author` and sample metadata accurate
+- edit [gallery.json](references/templates/gallery.json) for bundled sample records, then run `python scripts/gallery.py` to rebuild the Markdown views. Preserve the recorded prompt and historical model ID. Append rewrites to `revisions` and use `null` for an unrecorded provider
 - include only samples and copy that can be redistributed
 - separate any code snippets or helper scripts from template content when they need a different license

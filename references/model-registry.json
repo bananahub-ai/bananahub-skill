@@ -1,127 +1,484 @@
 {
-  "version": "2.0.0",
-  "updated": "2026-04-22",
+  "schema_version": 3,
+  "version": "3.1.0",
+  "updated": "2026-12-12",
   "default_profile": "gpt",
+  "preset_edges": {"0.5K": 512, "1K": 1024, "2K": 2048, "4K": 4096, "8K": 8192},
+  "manual_capabilities": [
+    "exact_text_rendering",
+    "subject_preservation"
+  ],
+  "manual_capability_gates": {
+    "exact_text_rendering": "exact_text_matches",
+    "subject_preservation": "subject_identity_preserved"
+  },
+  "provider_aliases": {
+    "google": "google-ai-studio",
+    "google-ai": "google-ai-studio",
+    "google-ai-studio": "google-ai-studio",
+    "developer-api": "google-ai-studio",
+    "proxy": "gemini-compatible",
+    "relay": "gemini-compatible",
+    "custom-endpoint": "gemini-compatible",
+    "ai-studio": "google-ai-studio",
+    "gemini-developer-api": "google-ai-studio",
+    "gemini-compatible": "gemini-compatible",
+    "compatible": "gemini-compatible",
+    "vertex": "vertex-ai",
+    "vertex-ai": "vertex-ai",
+    "openai": "openai",
+    "openai-official": "openai",
+    "openai-compatible": "openai-compatible",
+    "chatgpt": "chatgpt-compatible",
+    "chatgpt-compatible": "chatgpt-compatible"
+  },
   "providers": {
     "google-ai-studio": {
       "family": "gemini-image",
       "display_name": "Google AI Studio",
-      "default_model": "gemini-3-pro-image-preview",
+      "endpoint_type": "official",
+      "capability_verification": "verified",
+      "default_model": "gemini-3.1-flash-image",
       "api_key_env": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
       "base_url_env": [],
       "fallback_models": [
-        "gemini-3-pro-image-preview",
-        "gemini-3.1-flash-image-preview",
-        "gemini-2.5-flash-image",
-        "gemini-2.0-flash-preview-image-generation"
+        "gemini-3.1-flash-image",
+        "gemini-3-pro-image",
+        "gemini-3.1-flash-lite-image"
+      ],
+      "sources": [
+        "https://ai.google.dev/gemini-api/docs/image-generation",
+        "https://ai.google.dev/gemini-api/docs/models"
       ]
     },
     "gemini-compatible": {
       "family": "gemini-image",
       "display_name": "Gemini-Compatible Endpoint",
-      "default_model": "gemini-3-pro-image-preview",
+      "endpoint_type": "compatible",
+      "capability_verification": "unknown",
+      "default_model": "gemini-3.1-flash-image",
       "api_key_env": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
       "base_url_env": ["GOOGLE_GEMINI_BASE_URL", "GEMINI_BASE_URL", "BANANAHUB_BASE_URL"],
       "fallback_models": [
-        "gemini-3-pro-image-preview",
-        "gemini-3.1-flash-image-preview",
-        "gemini-2.5-flash-image",
-        "gemini-2.0-flash-preview-image-generation"
+        "gemini-3.1-flash-image",
+        "gemini-3-pro-image",
+        "gemini-3.1-flash-lite-image"
+      ],
+      "capability_overrides": {
+        "edit": "unknown",
+        "mask": "unknown",
+        "max_input_images": "unknown",
+        "recommended_max_input_images": "unknown",
+        "image_sizes": "unknown",
+        "aspect_ratios": "unknown",
+        "custom_size": "unknown",
+        "native_transparency": "unknown",
+        "formats": "unknown",
+        "quality": "unknown",
+        "compression": "unknown",
+        "response_format": "unknown",
+        "input_fidelity": "unknown",
+        "grounding": "unknown",
+        "stateful": "unknown",
+        "streaming": "unknown",
+        "reference_limits": "unknown"
+      },
+      "sources": [
+        "https://ai.google.dev/gemini-api/docs/openai"
       ]
     },
     "vertex-ai": {
       "family": "gemini-image",
       "display_name": "Vertex AI",
-      "default_model": "gemini-3-pro-image-preview",
+      "endpoint_type": "official",
+      "capability_verification": "verified",
+      "default_model": "gemini-3.1-flash-image",
       "api_key_env": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
       "base_url_env": [],
       "fallback_models": [
-        "gemini-3-pro-image-preview",
-        "gemini-3.1-flash-image-preview",
-        "gemini-2.5-flash-image"
+        "gemini-3.1-flash-image",
+        "gemini-3-pro-image",
+        "gemini-3.1-flash-lite-image"
+      ],
+      "sources": [
+        "https://cloud.google.com/vertex-ai/generative-ai/docs/multimodal/image-generation"
       ]
     },
     "openai": {
       "family": "gpt-image",
       "display_name": "OpenAI",
+      "endpoint_type": "official",
+      "capability_verification": "verified",
       "default_model": "gpt-image-2",
       "api_key_env": ["OPENAI_API_KEY"],
       "base_url_env": ["OPENAI_BASE_URL"],
-      "fallback_models": ["gpt-image-2", "gpt-image-1.5", "gpt-image-1"]
+      "fallback_models": ["gpt-image-2", "gpt-image-2.6-flare"],
+      "sources": [
+        "https://developers.openai.com/api/docs/guides/image-generation"
+      ]
     },
     "openai-compatible": {
-      "family": "unknown-openai-compatible",
+      "family": "gpt-image",
       "display_name": "OpenAI-Compatible Endpoint",
+      "endpoint_type": "compatible",
+      "capability_verification": "unknown",
       "default_model": "gpt-image-2",
       "api_key_env": ["OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"],
       "base_url_env": ["OPENAI_BASE_URL", "BANANAHUB_BASE_URL", "GOOGLE_GEMINI_BASE_URL"],
-      "fallback_models": []
+      "fallback_models": ["gpt-image-2"],
+      "capability_overrides": {
+        "edit": "unknown",
+        "mask": "unknown",
+        "max_input_images": "unknown",
+        "recommended_max_input_images": "unknown",
+        "image_sizes": "unknown",
+        "aspect_ratios": "unknown",
+        "custom_size": "unknown",
+        "native_transparency": "unknown",
+        "formats": "unknown",
+        "quality": "unknown",
+        "compression": "unknown",
+        "response_format": "unknown",
+        "input_fidelity": "unknown",
+        "grounding": "unknown",
+        "stateful": "unknown",
+        "streaming": "unknown",
+        "reference_limits": "unknown"
+      },
+      "sources": [
+        "https://developers.openai.com/api/docs/guides/image-generation"
+      ]
     },
     "chatgpt-compatible": {
       "family": "chat-image",
       "display_name": "ChatGPT-Compatible Chat Image Endpoint",
+      "endpoint_type": "compatible",
+      "capability_verification": "unknown",
       "default_model": "gpt-5.4",
       "api_key_env": ["BANANAHUB_CHATGPT_API_KEY", "CHATGPT_COMPATIBLE_API_KEY"],
       "base_url_env": ["BANANAHUB_CHATGPT_BASE_URL", "CHATGPT_COMPATIBLE_BASE_URL"],
-      "fallback_models": ["gpt-5.4"]
+      "fallback_models": ["gpt-5.4"],
+      "capability_overrides": {
+        "generate": "unknown",
+        "edit": "unknown",
+        "mask": "unknown",
+        "max_input_images": "unknown",
+        "recommended_max_input_images": "unknown",
+        "image_sizes": "unknown",
+        "aspect_ratios": "unknown",
+        "custom_size": "unknown",
+        "native_transparency": "unknown",
+        "formats": "unknown",
+        "quality": "unknown",
+        "compression": "unknown",
+        "response_format": "unknown",
+        "input_fidelity": "unknown",
+        "grounding": "unknown",
+        "stateful": "unknown",
+        "streaming": "unknown",
+        "reference_limits": "unknown"
+      },
+      "sources": [
+        "https://developers.openai.com/api/docs/models/gpt-5.4"
+      ]
     }
   },
   "models": {
-    "gemini-3-pro-image-preview": {
+    "gemini-3.1-flash-lite-image": {
       "provider": "google-ai-studio",
+      "providers": ["google-ai-studio", "gemini-compatible", "vertex-ai"],
       "family": "gemini-image",
-      "display_name": "Gemini 3 Pro Image Preview",
-      "aliases": ["nano-banana-pro", "nano-banana-pro-preview"],
-      "capability_profile": "gemini-pro-image"
+      "display_name": "Gemini 3.1 Flash Lite Image",
+      "aliases": ["gemini-3.1-flash-lite-image-preview", "nano-banana-lite"],
+      "lifecycle": {
+        "status": "active"
+      },
+      "capabilities": {
+        "generate": true,
+        "edit": true,
+        "mask": false,
+        "max_input_images": 14,
+        "recommended_max_input_images": 3,
+        "image_sizes": ["1K"],
+        "aspect_ratios": ["1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4", "8:1", "9:16", "16:9", "21:9"],
+        "native_transparency": false,
+        "formats": ["png"],
+        "quality": [],
+        "compression": {"supported": false, "formats": []},
+        "response_format": false,
+        "input_fidelity": "automatic",
+        "grounding": {"google_search": false, "image_search": false},
+        "stateful": true,
+        "streaming": true,
+        "reference_limits": {"total": 14, "high_fidelity_objects": 14, "guidance": "Use few references; multi-reference and long edit chains are not this model's strength."}
+      },
+      "sources": [
+        "https://ai.google.dev/gemini-api/docs/models/gemini-3.1-flash-lite-image",
+        "https://ai.google.dev/gemini-api/docs/image-generation"
+      ]
     },
-    "gemini-3.1-flash-image-preview": {
+    "gemini-3.1-flash-image": {
       "provider": "google-ai-studio",
+      "providers": ["google-ai-studio", "gemini-compatible", "vertex-ai"],
       "family": "gemini-image",
-      "display_name": "Gemini 3.1 Flash Image Preview",
-      "aliases": ["nano-banana-2", "nano-banana-flash"],
-      "capability_profile": "gemini-flash-image"
+      "display_name": "Gemini 3.1 Flash Image",
+      "aliases": ["gemini-3.1-flash-image-preview", "nano-banana-2", "nano-banana-flash"],
+      "lifecycle": {
+        "status": "active"
+      },
+      "capabilities": {
+        "generate": true,
+        "edit": true,
+        "mask": false,
+        "max_input_images": 14,
+        "recommended_max_input_images": 14,
+        "image_sizes": ["0.5K", "1K", "2K", "4K"],
+        "aspect_ratios": ["1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4", "8:1", "9:16", "16:9", "21:9"],
+        "native_transparency": false,
+        "formats": ["png"],
+        "quality": [],
+        "compression": {"supported": false, "formats": []},
+        "response_format": false,
+        "input_fidelity": "automatic",
+        "grounding": {"google_search": true, "image_search": true},
+        "stateful": true,
+        "streaming": true,
+        "reference_limits": {"total": 14, "high_fidelity_objects": 10, "characters": 4}
+      },
+      "sources": [
+        "https://ai.google.dev/gemini-api/docs/models/gemini-3.1-flash-image",
+        "https://ai.google.dev/gemini-api/docs/image-generation"
+      ]
+    },
+    "gemini-3-pro-image": {
+      "provider": "google-ai-studio",
+      "providers": ["google-ai-studio", "gemini-compatible", "vertex-ai"],
+      "family": "gemini-image",
+      "display_name": "Gemini 3 Pro Image",
+      "aliases": ["gemini-3-pro-image-preview", "nano-banana-pro", "nano-banana-pro-preview"],
+      "lifecycle": {
+        "status": "active"
+      },
+      "capabilities": {
+        "generate": true,
+        "edit": true,
+        "mask": false,
+        "max_input_images": 14,
+        "recommended_max_input_images": 14,
+        "image_sizes": ["1K", "2K", "4K"],
+        "aspect_ratios": ["1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"],
+        "native_transparency": false,
+        "formats": ["png"],
+        "quality": [],
+        "compression": {"supported": false, "formats": []},
+        "response_format": false,
+        "input_fidelity": "automatic",
+        "grounding": {"google_search": true, "image_search": false},
+        "stateful": true,
+        "streaming": true,
+        "reference_limits": {"total": 14, "high_fidelity_objects": 6, "characters": 5, "style_images": 3}
+      },
+      "sources": [
+        "https://ai.google.dev/gemini-api/docs/models/gemini-3-pro-image",
+        "https://ai.google.dev/gemini-api/docs/image-generation"
+      ]
     },
     "gemini-2.5-flash-image": {
       "provider": "google-ai-studio",
+      "providers": ["google-ai-studio", "gemini-compatible", "vertex-ai"],
       "family": "gemini-image",
-      "display_name": "Gemini 2.5 Flash Image",
+      "display_name": "Gemini 2.5 Flash Image (Legacy)",
       "aliases": ["nano-banana", "nano-banana-1"],
-      "capability_profile": "gemini-flash-image"
+      "lifecycle": {
+        "status": "legacy",
+        "replacement": "gemini-3.1-flash-lite-image",
+        "retirement": "2027-03-15"
+      },
+      "capabilities": {
+        "generate": true,
+        "edit": true,
+        "mask": false,
+        "max_input_images": 3,
+        "recommended_max_input_images": 3,
+        "image_sizes": ["1K"],
+        "aspect_ratios": ["1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"],
+        "native_transparency": false,
+        "formats": ["png"],
+        "quality": [],
+        "compression": {"supported": false, "formats": []},
+        "response_format": false,
+        "input_fidelity": "automatic",
+        "grounding": {"google_search": false, "image_search": false},
+        "stateful": true,
+        "streaming": true,
+        "reference_limits": {"total": 3}
+      },
+      "sources": [
+        "https://ai.google.dev/gemini-api/docs/models/gemini-2.5-flash-image",
+        "https://ai.google.dev/gemini-api/docs/deprecations"
+      ]
     },
-    "gemini-2.0-flash-preview-image-generation": {
-      "provider": "google-ai-studio",
+    "gpt-image-2.6-flare": {
+      "display_name": "GPT Image 2.6 Flare",
+      "family": "gpt-image",
+      "provider": "openai",
+      "providers": ["openai", "openai-compatible"],
+      "snapshot_prefix": "gpt-image-2.6-flare-",
+      "capability_profile": "gpt-image-2",
+      "capabilities": {"transparency_preview": false, "quality": ["auto", "low", "medium", "high", "xhigh", "max"]},
+      "sources": ["https://developers.openai.com/api/docs/guides/image-generation"]
+    },
+    "gpt-image-2.6-sunburst": {
+      "display_name": "GPT Image 2.6 Sunburst",
+      "family": "gpt-image",
+      "provider": "openai",
+      "providers": ["openai", "openai-compatible"],
+      "snapshot_prefix": "gpt-image-2.6-sunburst-",
+      "capability_profile": "gpt-image-2",
+      "capabilities": {"transparency_preview": false, "quality": ["auto", "low", "medium", "high", "xhigh", "max"]},
+      "sources": ["https://developers.openai.com/api/docs/guides/image-generation"]
+    },
+    "gemini-nano-banana-3": {
+      "display_name": "Nano Banana 3",
       "family": "gemini-image",
-      "display_name": "Gemini 2.0 Flash Image Generation",
-      "aliases": ["gemini-flash-image-legacy"],
-      "capability_profile": "gemini-legacy-image"
+      "provider": "google-ai-studio",
+      "providers": ["google-ai-studio"],
+      "transport": "gemini-interactions",
+      "aliases": ["nano-banana-3"],
+      "capabilities": {
+        "generate": true, "edit": true, "mask": true, "max_input_images": 14,
+        "image_sizes": ["1K", "2K", "4K", "8K"],
+        "aspect_ratios": ["1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4", "8:1", "9:16", "16:9", "21:9"],
+        "native_transparency": true, "formats": ["png", "jpeg"], "quality": [],
+        "compression": {"supported": false}, "response_format": false, "input_fidelity": false
+      },
+      "sources": ["https://ai.google.dev/gemini-api/docs/image-generation"]
+    },
+    "gemini-nano-banana-2.1": {
+      "display_name": "Nano Banana 2.1",
+      "family": "gemini-image",
+      "provider": "google-ai-studio",
+      "providers": ["google-ai-studio"],
+      "transport": "gemini-interactions",
+      "aliases": ["nano-banana-2.1"],
+      "capabilities": {
+        "generate": true, "edit": true, "mask": false, "max_input_images": 14,
+        "image_sizes": ["1K", "2K", "4K"],
+        "aspect_ratios": ["1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4", "8:1", "9:16", "16:9", "21:9"],
+        "native_transparency": false, "formats": ["png", "jpeg"], "quality": [],
+        "compression": {"supported": false}, "response_format": false, "input_fidelity": false
+      },
+      "sources": ["https://ai.google.dev/gemini-api/docs/image-generation"]
     },
     "gpt-image-2": {
       "provider": "openai",
+      "providers": ["openai", "openai-compatible"],
       "family": "gpt-image",
       "display_name": "GPT Image 2",
       "aliases": ["gpt-image2", "gpt image 2"],
-      "capability_profile": "gpt-image-2"
+      "snapshot_prefix": "gpt-image-2-",
+      "lifecycle": {
+        "status": "active"
+      },
+      "capabilities": {
+        "generate": true,
+        "edit": true,
+        "mask": true,
+        "max_input_images": 16,
+        "recommended_max_input_images": 16,
+        "image_sizes": ["auto", "1024x1024", "1536x1024", "1024x1536", "custom"],
+        "aspect_ratios": ["auto", "1:1", "3:2", "2:3"],
+        "custom_size": {
+          "supported": true,
+          "max_edge": 3840,
+          "multiple_of": 16,
+          "max_aspect_ratio": 3,
+          "min_pixels": 655360,
+          "max_pixels": 8294400
+        },
+        "native_transparency": true,
+        "transparency_preview": true,
+        "formats": ["png", "jpeg", "webp"],
+        "quality": ["auto", "low", "medium", "high"],
+        "compression": {"supported": true, "formats": ["jpeg", "webp"], "min": 0, "max": 100},
+        "response_format": false,
+        "input_fidelity": "fixed_high",
+        "grounding": false,
+        "stateful": true,
+        "streaming": true
+      },
+      "sources": [
+        "https://developers.openai.com/api/docs/models/gpt-image-2",
+        "https://developers.openai.com/api/docs/guides/image-generation"
+      ]
     },
     "gpt-image-1.5": {
       "provider": "openai",
+      "providers": ["openai", "openai-compatible"],
       "family": "gpt-image",
       "display_name": "GPT Image 1.5",
       "aliases": ["gpt-image15", "gpt image 1.5"],
-      "capability_profile": "gpt-image-1-5"
-    },
-    "gpt-image-1": {
-      "provider": "openai",
-      "family": "gpt-image",
-      "display_name": "GPT Image 1",
-      "aliases": ["gpt-image", "gpt image"],
-      "capability_profile": "gpt-image-1"
+      "lifecycle": {
+        "status": "retired",
+        "deprecated": "2026-06-02",
+        "replacement": "gpt-image-2.6-flare",
+        "retirement": "2026-12-01"
+      },
+      "capabilities": {
+        "generate": true,
+        "edit": true,
+        "mask": true,
+        "max_input_images": 16,
+        "recommended_max_input_images": 16,
+        "image_sizes": ["auto", "1024x1024", "1536x1024", "1024x1536"],
+        "aspect_ratios": ["auto", "1:1", "3:2", "2:3"],
+        "native_transparency": true,
+        "formats": ["png", "jpeg", "webp"],
+        "quality": ["auto", "low", "medium", "high"],
+        "compression": {"supported": true, "formats": ["jpeg", "webp"], "min": 0, "max": 100},
+        "response_format": false,
+        "input_fidelity": ["low", "high"],
+        "grounding": false,
+        "stateful": true,
+        "streaming": true
+      },
+      "sources": [
+        "https://developers.openai.com/api/docs/models/gpt-image-1.5",
+        "https://developers.openai.com/api/docs/deprecations#2026-06-02-gpt-image-model-deprecations"
+      ]
     },
     "gpt-5.4": {
       "provider": "chatgpt-compatible",
+      "providers": ["chatgpt-compatible"],
       "family": "chat-image",
       "display_name": "GPT 5.4 Chat Image",
       "aliases": ["gpt5.4", "gpt 5.4"],
-      "capability_profile": "chat-image"
+      "lifecycle": {
+        "status": "active"
+      },
+      "capabilities": {
+        "generate": "unknown",
+        "edit": "unknown",
+        "mask": "unknown",
+        "max_input_images": "unknown",
+        "recommended_max_input_images": "unknown",
+        "image_sizes": "unknown",
+        "aspect_ratios": "unknown",
+        "custom_size": "unknown",
+        "native_transparency": "unknown",
+        "formats": "unknown",
+        "quality": "unknown",
+        "compression": "unknown",
+        "response_format": "unknown",
+        "input_fidelity": "unknown",
+        "grounding": "unknown",
+        "stateful": "unknown",
+        "streaming": "unknown",
+        "reference_limits": "unknown"
+      },
+      "sources": [
+        "https://developers.openai.com/api/docs/models/gpt-5.4"
+      ]
     }
   }
 }

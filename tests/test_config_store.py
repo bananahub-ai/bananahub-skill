@@ -44,7 +44,7 @@ def test_chatgpt_inference_and_validation():
     assert support["capabilities"]["edit"] is False
 
 
-def test_openai_compatible_exposes_images_api_edit_capabilities():
+def test_openai_compatible_marks_advanced_image_capabilities_unknown():
     config = {
         "BANANAHUB_PROVIDER": "openai-compatible",
         "BANANAHUB_TRANSPORT": "openai-rest",
@@ -55,8 +55,8 @@ def test_openai_compatible_exposes_images_api_edit_capabilities():
     support = config_store.runtime_support_status(config)
 
     assert support["supported"] is True
-    assert support["capabilities"]["edit"] is True
-    assert support["capabilities"]["mask_edit"] is True
+    assert support["capabilities"]["edit"] == "unknown"
+    assert support["capabilities"]["mask_edit"] == "unknown"
 
 
 def test_empty_config_defaults_to_openai_compatible_gpt_path():
@@ -99,6 +99,22 @@ def test_openai_compatible_accepts_openai_api_key():
     assert config_store.config_validation_errors(config) == []
 
 
+def test_official_openai_rejects_custom_gateway_config():
+    config = {
+        "BANANAHUB_PROVIDER": "openai",
+        "BANANAHUB_TRANSPORT": "openai-rest",
+        "BANANAHUB_AUTH_MODE": "api_key",
+        "OPENAI_API_KEY": "official-key",
+        "OPENAI_BASE_URL": "https://old-gateway.example/v1",
+    }
+
+    errors = config_store.config_validation_errors(config)
+
+    assert len(errors) == 1
+    assert "official OpenAI endpoint" in errors[0]
+    assert "openai-compatible" in errors[0]
+
+
 def test_resolved_from_is_provider_scoped_and_ignored_sources_are_explicit():
     config = {
         "BANANAHUB_PROVIDER": "google-ai-studio",
@@ -136,6 +152,111 @@ def test_command_provider_override():
     assert updated["BANANAHUB_PROVIDER"] == "openai"
     assert updated["BANANAHUB_TRANSPORT"] == "openai-rest"
     assert config["BANANAHUB_PROVIDER"] == "google-ai-studio"
+
+
+def test_cross_provider_override_cannot_reuse_compatible_gateway_for_official_openai():
+    config = {
+        "BANANAHUB_PROVIDER": "openai-compatible",
+        "BANANAHUB_TRANSPORT": "openai-rest",
+        "BANANAHUB_AUTH_MODE": "api_key",
+        "BANANAHUB_MODEL": "gateway-image-model",
+        "OPENAI_API_KEY": "gateway-key",
+        "OPENAI_BASE_URL": "https://gateway.example/v1",
+        "GOOGLE_GEMINI_BASE_URL": "https://inactive.example/v1",
+    }
+
+    updated = config_store.apply_command_provider_override(config, "openai")
+
+    assert updated["BANANAHUB_PROVIDER"] == "openai"
+    assert updated["BANANAHUB_TRANSPORT"] == "openai-rest"
+    assert updated["BANANAHUB_AUTH_MODE"] == "api_key"
+    assert "BANANAHUB_MODEL" not in updated
+    assert "OPENAI_API_KEY" not in updated
+    assert "OPENAI_BASE_URL" not in updated
+    assert "GOOGLE_GEMINI_BASE_URL" not in updated
+    effective = config_store.serialize_effective_config(updated, lambda _: None)
+    assert effective["base_url"] == "https://api.openai.com/v1"
+    assert effective["endpoint_resolution"]["resolved_base_url"] == "https://api.openai.com/v1"
+
+
+def test_cross_provider_override_restores_explicit_target_environment_secret():
+    config = {
+        "BANANAHUB_PROVIDER": "openai-compatible",
+        "BANANAHUB_TRANSPORT": "openai-rest",
+        "BANANAHUB_AUTH_MODE": "api_key",
+        "OPENAI_API_KEY": "persisted-gateway-key",
+        "OPENAI_BASE_URL": "https://gateway.example/v1",
+    }
+
+    updated = config_store.apply_command_provider_override(
+        config,
+        "openai",
+        environment={"OPENAI_API_KEY": "explicit-official-key"},
+    )
+
+    assert updated["OPENAI_API_KEY"] == "explicit-official-key"
+    assert "OPENAI_BASE_URL" not in updated
+    assert config_store.config_validation_errors(updated) == []
+
+
+def test_cross_provider_override_keeps_inactive_destination_env_fields_only():
+    config = {
+        "BANANAHUB_PROVIDER": "google-ai-studio",
+        "BANANAHUB_TRANSPORT": "genai",
+        "BANANAHUB_AUTH_MODE": "api_key",
+        "BANANAHUB_MODEL": "gemini-model",
+        "GEMINI_API_KEY": "google-key",
+        "GOOGLE_GEMINI_BASE_URL": "https://old-gemini-gateway.example/v1",
+        "OPENAI_API_KEY": "destination-gateway-key",
+        "OPENAI_BASE_URL": "https://destination-gateway.example/v1",
+        "GOOGLE_CLOUD_PROJECT": "old-project",
+        "BANANAHUB_CHATGPT_API_KEY": "unrelated-key",
+    }
+
+    updated = config_store.apply_command_provider_override(config, "openai-compatible")
+
+    assert updated["OPENAI_API_KEY"] == "destination-gateway-key"
+    assert updated["OPENAI_BASE_URL"] == "https://destination-gateway.example/v1"
+    assert "GEMINI_API_KEY" not in updated
+    assert "GOOGLE_GEMINI_BASE_URL" not in updated
+    assert "GOOGLE_CLOUD_PROJECT" not in updated
+    assert "BANANAHUB_CHATGPT_API_KEY" not in updated
+    assert "BANANAHUB_MODEL" not in updated
+    assert config_store.config_validation_errors(updated) == []
+
+
+def test_same_provider_override_preserves_provider_state():
+    config = {
+        "BANANAHUB_PROVIDER": "openai-compatible",
+        "BANANAHUB_TRANSPORT": "openai-rest",
+        "BANANAHUB_AUTH_MODE": "api_key",
+        "BANANAHUB_MODEL": "gateway-image-model",
+        "OPENAI_API_KEY": "gateway-key",
+        "OPENAI_BASE_URL": "https://gateway.example/v1",
+    }
+
+    updated = config_store.apply_command_provider_override(config, "openai-compatible")
+
+    assert updated == config
+    assert updated is not config
+
+
+def test_vertex_override_defaults_to_adc_after_old_provider_auth_is_removed():
+    config = {
+        "BANANAHUB_PROVIDER": "google-ai-studio",
+        "BANANAHUB_TRANSPORT": "genai",
+        "BANANAHUB_AUTH_MODE": "api_key",
+        "GEMINI_API_KEY": "old-ai-studio-key",
+        "GOOGLE_CLOUD_PROJECT": "destination-project",
+        "GOOGLE_CLOUD_LOCATION": "us-central1",
+    }
+
+    updated = config_store.apply_command_provider_override(config, "vertex-ai")
+
+    assert "GEMINI_API_KEY" not in updated
+    assert updated["BANANAHUB_AUTH_MODE"] == "adc"
+    assert updated["GOOGLE_CLOUD_PROJECT"] == "destination-project"
+    assert updated["GOOGLE_CLOUD_LOCATION"] == "us-central1"
 
 
 def test_persisted_config_roundtrip(tmp_path=None):
@@ -309,13 +430,19 @@ def test_env_override_flag_allows_env_to_override_persisted_profile(tmp_path=Non
 if __name__ == "__main__":
     test_profile_merge()
     test_chatgpt_inference_and_validation()
-    test_openai_compatible_exposes_images_api_edit_capabilities()
+    test_openai_compatible_marks_advanced_image_capabilities_unknown()
     test_empty_config_defaults_to_openai_compatible_gpt_path()
     test_openai_base_url_infers_openai_compatible_provider()
     test_existing_gemini_key_keeps_google_ai_studio_provider()
     test_openai_compatible_accepts_openai_api_key()
+    test_official_openai_rejects_custom_gateway_config()
     test_resolved_from_is_provider_scoped_and_ignored_sources_are_explicit()
     test_command_provider_override()
+    test_cross_provider_override_cannot_reuse_compatible_gateway_for_official_openai()
+    test_cross_provider_override_restores_explicit_target_environment_secret()
+    test_cross_provider_override_keeps_inactive_destination_env_fields_only()
+    test_same_provider_override_preserves_provider_state()
+    test_vertex_override_defaults_to_adc_after_old_provider_auth_is_removed()
     test_persisted_config_roundtrip()
     test_env_fills_missing_but_does_not_override_persisted_profile()
     test_env_override_flag_allows_env_to_override_persisted_profile()

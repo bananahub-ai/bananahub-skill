@@ -1,7 +1,7 @@
 interface:
   display_name: "BananaHub"
-  short_description: "Prompt optimization, image routing, host tools, and templates"
-  default_prompt: "Use $bananahub to optimize an image request before generation, route it through GPT Image, Gemini, a compatible gateway, or a host-native image tool, and discover matching templates."
+  short_description: "Generate, edit, check and reuse image assets"
+  default_prompt: "Use $bananahub to deliver this image using my chosen route and check the requirements I specified."
 
 policy:
   allow_implicit_invocation: true

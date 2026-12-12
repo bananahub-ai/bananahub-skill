@@ -115,6 +115,114 @@ def test_quickset_defaults_openai_compatible_to_gpt_image_2():
     assert bananahub._default_profile_for_provider("openai-compatible") == "gpt"
 
 
+def test_quickset_switches_shared_gpt_profile_to_official_openai_without_gateway_state():
+    with TempBananahubEnv(), TempHome() as config_path:
+        stdout = StringIO()
+        with redirect_stdout(stdout):
+            bananahub.cmd_config_quickset(
+                quickset_args(
+                    provider="openai-compatible",
+                    api_key="gateway-key",
+                    base_url="https://gateway.example/v1",
+                    model="gateway-image-model",
+                )
+            )
+            bananahub.cmd_config_quickset(
+                quickset_args(
+                    provider="openai",
+                    api_key="official-openai-key",
+                    base_url=None,
+                    model="gpt-image-2",
+                )
+            )
+        raw = json.loads(config_path.read_text())
+
+    assert raw["profiles"]["gpt"] == {
+        "provider": "openai",
+        "auth_mode": "api_key",
+        "openai_api_key": "official-openai-key",
+        "model": "gpt-image-2",
+    }
+
+
+def test_cross_provider_profile_update_clears_all_old_provider_fields():
+    persisted = {
+        "profiles": {
+            "shared": {
+                "provider": "vertex-ai",
+                "transport": "genai",
+                "auth_mode": "adc",
+                "model": "old-model",
+                "api_key": "old-google-key",
+                "base_url": "https://old-gateway.example/v1",
+                "project": "old-project",
+                "location": "old-location",
+                "use_vertexai": True,
+                "chatgpt_user_agent": "old-agent",
+                "label": "keep this metadata",
+            }
+        }
+    }
+
+    target = bananahub._apply_config_updates(
+        persisted,
+        provider="openai-compatible",
+        api_key="new-gateway-key",
+        base_url="https://new-gateway.example/v1",
+        model="gpt-image-2",
+        auth_mode="api_key",
+        profile="shared",
+    )
+
+    assert target == {
+        "provider": "openai-compatible",
+        "auth_mode": "api_key",
+        "openai_api_key": "new-gateway-key",
+        "model": "gpt-image-2",
+        "openai_base_url": "https://new-gateway.example/v1",
+        "label": "keep this metadata",
+    }
+
+
+def test_same_provider_profile_update_preserves_unmodified_route_and_model():
+    persisted = {
+        "profiles": {
+            "gpt": {
+                "provider": "openai-compatible",
+                "auth_mode": "api_key",
+                "openai_api_key": "old-key",
+                "openai_base_url": "https://gateway.example/v1",
+                "model": "gateway-image-model",
+            }
+        }
+    }
+
+    target = bananahub._apply_config_updates(
+        persisted,
+        provider="openai-compatible",
+        api_key="new-key",
+        profile="gpt",
+    )
+
+    assert target["openai_api_key"] == "new-key"
+    assert target["openai_base_url"] == "https://gateway.example/v1"
+    assert target["model"] == "gateway-image-model"
+    assert target["auth_mode"] == "api_key"
+
+
+def test_official_openai_profile_rejects_custom_endpoint():
+    target = {
+        "provider": "openai",
+        "openai_api_key": "official-key",
+        "openai_base_url": "https://gateway.example/v1",
+    }
+
+    error = bananahub._validate_persisted_target_config(target)
+
+    assert "official OpenAI endpoint" in error
+    assert "openai-compatible" in error
+
+
 def test_doctor_reports_missing_secret_and_agent_contract():
     config = {"BANANAHUB_PROVIDER": "openai-compatible", "OPENAI_BASE_URL": "https://token.bigfish.space/v1"}
     resolved = {"BANANAHUB_PROVIDER": "test", "OPENAI_BASE_URL": "test"}
@@ -129,7 +237,7 @@ def test_doctor_reports_missing_secret_and_agent_contract():
     assert "config quickset --provider openai-compatible" in diagnosis["suggested_commands"][0]
     assert "--api-key-stdin" in diagnosis["suggested_commands_stdin"][0]
     assert "gpt-image-2" in diagnosis["suggested_commands"][0]
-    assert diagnosis["config_path"].endswith(".config/bananahub/config.json")
+    assert diagnosis["config_path"].replace("\\", "/").endswith(".config/bananahub/config.json")
     assert "direct_agent_entry_when_user_explicitly_allows" in diagnosis["secret_entry_modes"]
     assert any("config quickset --api-key-stdin" in note for note in diagnosis["agent_notes"])
     assert any("interactive TTY" in note for note in diagnosis["agent_notes"])
@@ -204,7 +312,14 @@ def test_doctor_reports_env_shadowed_by_persisted_profile():
         "reason": "persistent_config_precedence",
     }]
 
-    diagnosis = bananahub._diagnose_config_state(config, resolved_from=resolved, skipped_env=skipped_env)
+    original_dependency_status = bananahub._dependency_status_for_provider
+    bananahub._dependency_status_for_provider = lambda provider: {"pillow": True}
+    try:
+        diagnosis = bananahub._diagnose_config_state(
+            config, resolved_from=resolved, skipped_env=skipped_env
+        )
+    finally:
+        bananahub._dependency_status_for_provider = original_dependency_status
 
     assert diagnosis["status"] == "ok"
     assert diagnosis["precedence"]["env_mode"] == "fill-missing"
@@ -295,6 +410,10 @@ def test_check_mode_reports_host_native_channel():
 if __name__ == "__main__":
     test_quickset_openai_compatible_writes_gpt_profile()
     test_quickset_defaults_openai_compatible_to_gpt_image_2()
+    test_quickset_switches_shared_gpt_profile_to_official_openai_without_gateway_state()
+    test_cross_provider_profile_update_clears_all_old_provider_fields()
+    test_same_provider_profile_update_preserves_unmodified_route_and_model()
+    test_official_openai_profile_rejects_custom_endpoint()
     test_doctor_reports_missing_secret_and_agent_contract()
     test_quickset_can_read_api_key_from_stdin()
     test_doctor_scopes_resolved_from_to_active_provider()

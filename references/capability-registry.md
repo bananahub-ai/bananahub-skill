@@ -1,95 +1,50 @@
-# Capability Registry
+# Image delivery and provider options
 
-This registry defines provider/model capabilities used by the skill, runtime, templates, and catalog. Treat capabilities as routing constraints, not marketing labels.
+The [registry](model-registry.json) supplies model aliases, provider defaults, retirement dates and supported controls. [OpenAI](providers/openai-gpt-image.md) and [Gemini](providers/gemini.md) each have a short adapter guide. See [source links](official-sources.md) when updating them.
 
-## Core Capabilities
+## Updating models
 
-| Capability | Meaning | Routing Impact |
-|---|---|---|
-| `text_to_image` | Generate an image from text only | Required for `generate` |
-| `image_edit` | Edit an existing image with text instructions | Required for `edit` |
-| `mask_edit` | Edit only masked regions | Prefer GPT Image/OpenAI-native routes when requested |
-| `multi_reference` | Accept multiple input/reference images | Validate max image count before execution |
-| `transparent_background` | Generate transparent or alpha-aware output | Route to providers with explicit support |
-| `custom_size` | Accept exact pixel dimensions | Use provider-specific size validation |
-| `native_quality` | Accept native quality presets | Map only when the provider supports them |
-| `output_format` | Choose output encoding such as PNG/JPEG/WebP | Route option through provider adapter |
-| `grounding` | Use current external data during image planning | Gemini-specific unless another provider exposes it |
+`models --local` reads the bundled [JSON](model-registry.json) or a valid user cache. `models --model <name>` resolves a single alias or snapshot. Add `--provider` to see the controls for a specific gateway. `models --requires mask --requires native_transparency` shows known support for both. Bare `models` uses the configured provider and reports whether its list came from a live response or fallback data.
 
-## Capability Layers
+To update independently of the skill, run one of these with a trusted snapshot. No source is contacted automatically. The HTTPS request uses no provider credentials.
 
-Not every BananaHub capability belongs at the same layer. Keep cross-model behavior in the skill layer, and keep provider/model-specific behavior behind registries and adapters.
+```bash
+python scripts/bananahub.py models --refresh ./model-registry.json
+python scripts/bananahub.py models --refresh "https://example.org/path/to/model-registry.json"
+```
 
-| Layer | Cross-Model? | Belongs Here | Examples |
-|---|---|---|---|
-| Skill workflow | Yes | Behavior the agent can perform before any provider call | prompt optimization, translation policy, `--direct` / `--raw`, prompt archiving, host-native delegation, prompt-only advisor fallback |
-| Template routing | Partly | Template selection and activation are common, but compatibility is provider/model-scoped | local/installed template lookup, variable filling, workflow state, provider compatibility matrix |
-| Provider family | No | Features exposed by one provider family or transport | Gemini aspect ratio and image-size presets, OpenAI `size` / `quality` / `background`, chat image URL extraction |
-| Model profile | No | Per-model aliases, default model, fallback chain, tested quality, and prompt variants | `gemini-3-pro-image-preview`, `gpt-image-2`, template `prompt_variant` and sample provenance |
-| Endpoint/runtime | No | Config, auth, base URL normalization, healthcheck, and vendor-specific transport constraints | `google-ai-studio`, `openai`, `openai-compatible`, `chatgpt-compatible` |
+Replace the example URL with the raw JSON from your release channel. A successful update atomically replaces `~/.config/bananahub/model-registry.json`. The CLI compares `updated` then `version`, rejects older revisions and retains the previous file if validation fails. To revert to the bundled snapshot, move the cached file aside. Saved provider credentials and explicit model choices stay in `config.json`.
 
-### Cross-Model Rule
+### Adding a model
 
-Treat these as cross-model skill-layer capabilities because they can run before any image API is available: prompt optimization, translation policy, conservative enhancement, prompt archiving, mode detection, template discovery, template activation, host-native delegation, and prompt-only advisory output.
+For a model with the same API and capabilities as an existing entry, add an entry under `models` and update the registry revision. This illustrative ID inherits providers, family, transport and capabilities. Override changed fields only. A nested capability such as `custom_size` is replaced as a unit. Aliases, snapshots, lifecycle and evidence belong to the new model.
 
-Treat these as **not** cross-model unless a registry/provider adapter explicitly says otherwise: image edit, mask edit, multiple reference images, transparent background, exact size control, native quality presets, output format/compression, model fallback, and generated-image fidelity.
+```json
+{
+  "example-next": {
+    "capability_profile": "gemini-nano-banana-3",
+    "aliases": ["example-fast"],
+    "capabilities": {"image_sizes": ["1K", "2K"], "mask": false}
+  }
+}
+```
 
-If a capability changes request payload shape, file validation, cost, policy behavior, or output parsing, it belongs below the skill layer and must be routed through provider/model metadata instead of being assumed globally.
+Check `models --model example-fast` and the planned `generate` or `edit --dry-run`. Only change provider defaults or fallback order deliberately. A new wire protocol, endpoint, authentication method or mask convention requires adapter code and tests. Historical gallery data has its own lifecycle.
 
-## Provider Capability Profiles
+## Before calling a provider
 
-### `gemini-image`
+Use `--dry-run` for unfamiliar combinations. Inspect `resolved_model`, `transport`, `provider_options`, `delivery`, `warnings`, and `max_provider_calls`. A dry run checks files, options and configuration locally. Account access and image quality require an actual request. A compatible gateway can expose a familiar model ID while implementing different options. Required unknown features need explicit `--allow-unknown-capabilities` where supported.
 
-- Supports text-to-image and image+text editing through Gemini image models.
-- Uses `aspect_ratio` and native image-size presets such as `1K`, `2K`, and `4K` where supported.
-- Supports multi-reference workflows; Gemini 3 image flows use up to 14 total input images.
-- Prompting favors natural descriptive English, explicit quoted in-image text, and concise task constraints.
-- Model aliases such as `nano-banana`, `nano-banana-pro`, and `nano-banana-2` resolve through `model-registry.json`.
+`--aspect` describes the intended shape. `--image-size` is a native preset. `--openai-size` requests exact provider pixels. `--resize` resamples locally after generation. Use a matching shape to avoid stretching. An edit with a `source` aspect is evaluated against the original image.
 
-### `gpt-image`
+## Transparency
 
-- Supports text-to-image through OpenAI Images API.
-- Supports image editing, multi-image references, and mask editing through OpenAI-native image endpoints or Responses API image generation tools.
-- Uses OpenAI-native options such as `size`, `n`, `quality`, `background`, `output_format`, `output_compression`, and `moderation` when supported by the selected model.
-- Prompting should be stricter about layout, exact text, edit deltas, and "keep everything else unchanged" instructions.
-- Do not inherit Gemini-specific limits such as 14 reference images or `1K/2K/4K` size presets unless the selected OpenAI model/provider explicitly supports an equivalent.
+`--background transparent` delivers PNG. `auto` requests native alpha for a known supported route. Other routes use a solid matte and local removal. Use `--transparency-mode native` to require verified native capability, or `--transparency-mode derived-solid-key` to request the latter explicitly. Key removal can damage similar foreground colors, soft hair, translucent objects, and shadows. Inspect the result.
 
-### `unknown-openai-compatible`
+For an existing flat matte, run `python scripts/bananahub.py transparent --input matte.png --matte-color "#00FF00" -o cutout.png`. This local operation needs no provider.
 
-- Represents third-party OpenAI-style endpoints with unknown image capabilities.
-- The runtime can attempt standard Images API generation, editing, multi-image references, and mask fields.
-- Do not assume model-specific quality, pricing, size constraints, or advanced options beyond what the gateway actually accepts.
-- Require explicit configured capabilities or a successful provider call before advertising advanced features as verified.
+## After generation
 
-## Selection Policy
+The CLI stages the outputs, then checks requested properties such as file count, format, ratio, dimensions and transparency. A failed hard check prevents publication. Semantic requirements such as exact text, factual accuracy and subject identity can return `review_required`. Inspect those at the intended viewing size.
 
-Provider/model selection follows this priority:
-
-1. Explicit command flags: `--provider`, `--profile`, `--model`.
-2. Active workflow/template state from the current conversation.
-3. Template compatibility matrix and best-tested model.
-4. User default profile from `~/.config/bananahub/config.json`.
-5. Capability requirement inferred from the task, for example mask editing or transparent output.
-6. Built-in default provider/model.
-
-Do not cross provider boundaries during fallback unless the user explicitly enables cross-provider fallback. Cross-provider fallback can change visual style, cost, policy behavior, and template validity.
-
-### `chat-image`
-
-- Represents chat/completions-style endpoints that can return images inside assistant messages.
-- BananaHub asks the model to include a markdown image URL or `data:image/...;base64` URL in the response, then extracts and saves the image.
-- Do not assume OpenAI Images API options, mask editing, exact size control, or edit support.
-- Treat output parsing as best-effort because each vendor may format image replies differently.
-- If a chat endpoint returns a protected `chatgpt.com/backend-api/estuary/content` URL, BananaHub may not be able to download it without browser/session credentials. In that case runtime returns `status: partial` and saves reference metadata.
-
-## Adapter Extension Contract
-
-Provider-specific runtime code lives under `scripts/providers/`. New providers should expose small functions with the same shape as existing adapters:
-
-- `try_generate(...) -> (image_bytes, warnings, error)` for byte-producing providers.
-- `try_edit(...) -> (image_bytes, warnings, error)` when image edit is supported.
-- `list_models(...)` only when the provider exposes model discovery.
-- Adapter functions should not print, exit, or read CLI args directly; `bananahub.py` owns CLI behavior and result formatting.
-- Provider adapters may accept injected normalizers/resolvers from `bananahub.py` to avoid import cycles.
-- Provider constants, aliases, transport defaults, endpoint normalization, and config-key mappings live in `scripts/runtime_config.py`. Update that module first when adding a provider.
-- Config loading, profile merging, validation, command-scoped provider overrides, and display serialization live in `scripts/config_store.py`. Update it when a provider needs new config fields or validation rules.
+`--strict-acceptance` holds an unresolved candidate under a separate `.review-…` name. The JSON `review_files` field contains its path. After review, promote the chosen file yourself. Regular runs publish reviewable files and keep the status visible. An automatic check alone cannot certify visual quality.

@@ -209,8 +209,12 @@ def runtime_support_status(config):
             reasons.append(f"provider '{provider}' requires transport '{cfg.TRANSPORT_OPENAI_REST}', not '{transport}'.")
         if auth_mode != cfg.AUTH_MODE_API_KEY:
             reasons.append(f"provider '{provider}' requires auth_mode '{cfg.AUTH_MODE_API_KEY}', not '{auth_mode}'.")
-        capabilities["edit"] = provider in {cfg.PROVIDER_OPENAI, cfg.PROVIDER_OPENAI_COMPATIBLE}
-        capabilities["mask_edit"] = provider in {cfg.PROVIDER_OPENAI, cfg.PROVIDER_OPENAI_COMPATIBLE}
+        if provider == cfg.PROVIDER_OPENAI:
+            capabilities["edit"] = True
+            capabilities["mask_edit"] = True
+        elif provider == cfg.PROVIDER_OPENAI_COMPATIBLE:
+            capabilities["edit"] = "unknown"
+            capabilities["mask_edit"] = "unknown"
         if provider == cfg.PROVIDER_CHATGPT_COMPATIBLE:
             capabilities["edit"] = False
             capabilities["chat_image"] = True
@@ -246,6 +250,13 @@ def config_validation_errors(config):
         errors.append("provider 'chatgpt-compatible' requires chatgpt_base_url or BANANAHUB_CHATGPT_BASE_URL.")
     if support["provider"] == cfg.PROVIDER_OPENAI_COMPATIBLE and not config.get("GOOGLE_GEMINI_BASE_URL") and not config.get("OPENAI_BASE_URL"):
         errors.append("provider 'openai-compatible' requires a base_url.")
+    if support["provider"] == cfg.PROVIDER_OPENAI and (
+        config.get("OPENAI_BASE_URL") or config.get("GOOGLE_GEMINI_BASE_URL")
+    ):
+        errors.append(
+            "provider 'openai' uses the official OpenAI endpoint and cannot use a custom base_url; "
+            "remove it or select provider 'openai-compatible'."
+        )
     return errors
 
 
@@ -313,15 +324,115 @@ def env_shadowed_config_sources(skipped_env):
     return list(skipped_env or [])
 
 
-def apply_command_provider_override(config, provider):
+_PROVIDER_RUNTIME_FIELDS = {
+    "GEMINI_API_KEY",
+    "OPENAI_API_KEY",
+    "BANANAHUB_CHATGPT_API_KEY",
+    "GOOGLE_GEMINI_BASE_URL",
+    "OPENAI_BASE_URL",
+    "BANANAHUB_CHATGPT_BASE_URL",
+    "BANANAHUB_CHATGPT_USER_AGENT",
+    "BANANAHUB_CHATGPT_REFERER",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+}
+
+_PROVIDER_ALLOWED_RUNTIME_FIELDS = {
+    cfg.PROVIDER_GOOGLE_AI_STUDIO: {"GEMINI_API_KEY"},
+    cfg.PROVIDER_GEMINI_COMPATIBLE: {"GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL"},
+    cfg.PROVIDER_VERTEX_AI: {
+        "GEMINI_API_KEY",
+        "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_CLOUD_LOCATION",
+        "GOOGLE_GENAI_USE_VERTEXAI",
+    },
+    cfg.PROVIDER_OPENAI: {"OPENAI_API_KEY"},
+    cfg.PROVIDER_OPENAI_COMPATIBLE: {
+        "GEMINI_API_KEY",
+        "OPENAI_API_KEY",
+        "GOOGLE_GEMINI_BASE_URL",
+        "OPENAI_BASE_URL",
+    },
+    cfg.PROVIDER_CHATGPT_COMPATIBLE: {
+        "BANANAHUB_CHATGPT_API_KEY",
+        "BANANAHUB_CHATGPT_BASE_URL",
+        "BANANAHUB_CHATGPT_USER_AGENT",
+        "BANANAHUB_CHATGPT_REFERER",
+    },
+}
+
+
+def _active_provider_secret(config, provider):
+    if config.get("BANANAHUB_AUTH_MODE", cfg.AUTH_MODE_API_KEY) != cfg.AUTH_MODE_API_KEY:
+        return None
+    if provider == cfg.PROVIDER_CHATGPT_COMPATIBLE:
+        return "BANANAHUB_CHATGPT_API_KEY"
+    if provider == cfg.PROVIDER_OPENAI:
+        return "OPENAI_API_KEY"
+    if provider == cfg.PROVIDER_OPENAI_COMPATIBLE:
+        return "OPENAI_API_KEY" if config.get("OPENAI_API_KEY") else "GEMINI_API_KEY"
+    return "GEMINI_API_KEY"
+
+
+def _active_provider_base_url(config, provider):
+    if provider == cfg.PROVIDER_CHATGPT_COMPATIBLE:
+        return "BANANAHUB_CHATGPT_BASE_URL"
+    if provider in {cfg.PROVIDER_OPENAI, cfg.PROVIDER_OPENAI_COMPATIBLE}:
+        return "OPENAI_BASE_URL" if config.get("OPENAI_BASE_URL") else "GOOGLE_GEMINI_BASE_URL"
+    if provider in {cfg.PROVIDER_GOOGLE_AI_STUDIO, cfg.PROVIDER_GEMINI_COMPATIBLE}:
+        return "GOOGLE_GEMINI_BASE_URL"
+    return None
+
+
+def _default_auth_mode_for_provider(config, provider):
+    if provider == cfg.PROVIDER_VERTEX_AI and not config.get("GEMINI_API_KEY"):
+        return cfg.AUTH_MODE_ADC
+    return cfg.AUTH_MODE_API_KEY
+
+
+def apply_command_provider_override(config, provider, environment=None):
     if not provider:
         return config
     updated = dict(config)
     normalized = cfg.normalize_provider(provider)
+    previous = cfg.normalize_provider(updated.get("BANANAHUB_PROVIDER") or cfg.DEFAULT_PROVIDER)
     updated["BANANAHUB_PROVIDER"] = normalized
-    updated["BANANAHUB_TRANSPORT"] = cfg.DEFAULT_TRANSPORT_BY_PROVIDER.get(normalized, cfg.TRANSPORT_GENAI)
-    if "BANANAHUB_AUTH_MODE" not in updated:
-        updated["BANANAHUB_AUTH_MODE"] = cfg.AUTH_MODE_API_KEY
+    if normalized == previous:
+        updated.setdefault(
+            "BANANAHUB_TRANSPORT",
+            cfg.DEFAULT_TRANSPORT_BY_PROVIDER.get(normalized, cfg.TRANSPORT_GENAI),
+        )
+        updated.setdefault(
+            "BANANAHUB_AUTH_MODE",
+            _default_auth_mode_for_provider(updated, normalized),
+        )
+        return updated
+
+    previous_secret = _active_provider_secret(updated, previous)
+    previous_base_url = _active_provider_base_url(updated, previous)
+    if previous_secret:
+        updated.pop(previous_secret, None)
+    if previous_base_url:
+        updated.pop(previous_base_url, None)
+
+    allowed_fields = _PROVIDER_ALLOWED_RUNTIME_FIELDS[normalized]
+    for key in _PROVIDER_RUNTIME_FIELDS - allowed_fields:
+        updated.pop(key, None)
+
+    # Model and auth choices are provider contracts, not portable profile data.
+    updated.pop("BANANAHUB_MODEL", None)
+    updated["BANANAHUB_TRANSPORT"] = cfg.DEFAULT_TRANSPORT_BY_PROVIDER.get(
+        normalized, cfg.TRANSPORT_GENAI
+    )
+    updated["BANANAHUB_AUTH_MODE"] = _default_auth_mode_for_provider(updated, normalized)
+    if environment is not None:
+        for key in allowed_fields:
+            for alias in cfg.ENV_KEY_ALIASES.get(key, (key,)):
+                value = environment.get(alias)
+                if value not in (None, ""):
+                    updated.setdefault(key, value)
+                    break
     return updated
 
 

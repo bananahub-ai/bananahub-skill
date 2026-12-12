@@ -3,9 +3,16 @@
 import base64
 import os
 
+try:
+    import model_registry
+except ImportError:
+    from scripts import model_registry
+
 from .common import http_fetch_bytes, http_json_request, http_multipart_request, join_endpoint
 
 DEFAULT_IMAGE_TIMEOUT_SECONDS = 900
+DEFAULT_IMAGE_DOWNLOAD_TIMEOUT_SECONDS = 120
+DEFAULT_IMAGE_DOWNLOAD_RETRIES = 2
 
 
 def request_timeout(config=None, override=None, default=DEFAULT_IMAGE_TIMEOUT_SECONDS):
@@ -24,8 +31,11 @@ def request_timeout(config=None, override=None, default=DEFAULT_IMAGE_TIMEOUT_SE
     return max(1, timeout)
 
 
-def is_gpt_image_model(model):
-    return str(model or "").strip().startswith("gpt-image")
+def _image_options(model):
+    entry = model_registry.model_entry(model) or {}
+    caps = entry.get("capabilities", {})
+    name = entry.get("capability_profile_model", model)
+    return name, entry.get("family") == "gpt-image", caps
 
 
 def auth_headers(config, provider_openai="openai", default_provider="google-ai-studio"):
@@ -59,30 +69,40 @@ def build_generation_payload(
     provider=None,
 ):
     is_openai_compatible = provider == "openai-compatible"
+    name, gpt_image, caps = _image_options(model)
     payload = {
         "model": model,
         "prompt": prompt,
     }
-    if response_format:
-        payload["response_format"] = response_format
     warnings = []
+    if response_format and caps.get("response_format") is not False:
+        payload["response_format"] = response_format
+    elif response_format:
+        warnings.append(f"`response_format` is omitted because {name} does not accept it.")
 
     if openai_size:
         payload["size"] = openai_size
-    elif is_openai_compatible:
-        payload["size"] = "auto"
+    elif not native_image_size and gpt_image:
+        aspect_size = {
+            "1:1": "1024x1024",
+            "3:2": "1536x1024",
+            "2:3": "1024x1536",
+            "auto": "auto",
+        }.get(str(aspect_ratio or "auto").lower())
+        if aspect_size:
+            payload["size"] = aspect_size
     if quality:
         payload["quality"] = quality
-    elif is_openai_compatible:
-        payload["quality"] = "medium"
     if background:
         payload["background"] = background
     if output_format:
         payload["output_format"] = output_format
-    elif is_openai_compatible:
-        payload["output_format"] = "png"
-    if output_compression is not None:
+    effective_output_format = output_format
+    supports_compression = str(effective_output_format or "png").lower() in {"jpeg", "webp"}
+    if output_compression is not None and (not gpt_image or supports_compression):
         payload["output_compression"] = output_compression
+    elif output_compression is not None:
+        warnings.append(f"`output_compression` is omitted for {name} unless output format is jpeg or webp.")
     if n is not None:
         payload["n"] = n
     if moderation:
@@ -90,8 +110,16 @@ def build_generation_payload(
     if user:
         payload["user"] = user
 
-    if is_openai_compatible and aspect_ratio and aspect_ratio != "1:1":
-        payload["extra_body"] = {"google": {"aspect_ratio": aspect_ratio}}
+    if (
+        is_openai_compatible
+        and aspect_ratio
+        and aspect_ratio != "1:1"
+        and not openai_size
+        and "size" not in payload
+    ):
+        warnings.append(
+            "Aspect ratio is not injected into a generic OpenAI-compatible request; use --openai-size or endpoint-specific configuration."
+        )
 
     if native_image_size:
         size_map = {
@@ -99,17 +127,25 @@ def build_generation_payload(
             "2K": "2048x2048",
             "4K": "4096x4096",
         }
-        if aspect_ratio and aspect_ratio != "1:1":
+        if is_openai_compatible:
             warnings.append(
-                f"`--image-size {native_image_size}` is ignored for openai-compatible generation when aspect ratio is not 1:1."
+                f"`--image-size {native_image_size}` is not mapped for a generic OpenAI-compatible endpoint; use --openai-size."
             )
-        elif not openai_size and not is_openai_compatible:
+        elif aspect_ratio and aspect_ratio != "1:1":
+            warnings.append(
+                f"`--image-size {native_image_size}` is ignored for OpenAI generation when aspect ratio is not 1:1."
+            )
+        elif not openai_size:
             payload["size"] = size_map[native_image_size]
 
     return payload, warnings
 
 
-def extract_images(response):
+def extract_images(
+    response,
+    download_timeout=DEFAULT_IMAGE_DOWNLOAD_TIMEOUT_SECONDS,
+    download_retries=DEFAULT_IMAGE_DOWNLOAD_RETRIES,
+):
     items = response.get("data") if isinstance(response, dict) else None
     if not isinstance(items, list) or not items:
         return [], "No image generated. The endpoint returned an empty response."
@@ -129,7 +165,19 @@ def extract_images(response):
             continue
         image_url = item.get("url")
         if image_url:
-            images.append(http_fetch_bytes(image_url))
+            try:
+                image_bytes = http_fetch_bytes(
+                    image_url,
+                    timeout=download_timeout,
+                    retries=download_retries,
+                )
+                if not image_bytes:
+                    raise RuntimeError("download returned an empty response")
+                images.append(image_bytes)
+            except Exception as exc:
+                errors.append(
+                    f"Image {index}: generated image download failed after local retries: {exc}"
+                )
             continue
         errors.append(f"Image {index}: no image data found in response.")
 
@@ -143,6 +191,27 @@ def extract_image_bytes(response):
     if error:
         return None, error
     return images[0], None
+
+
+def extract_response_metadata(response, transport_metadata=None):
+    """Keep response-level observability fields while excluding image payloads."""
+    metadata = dict(transport_metadata or {})
+    if not isinstance(response, dict):
+        return metadata
+    for key in ("id", "created", "usage", "background", "output_format", "quality", "size"):
+        if key in response:
+            metadata[key] = response[key]
+    items = response.get("data")
+    if isinstance(items, list):
+        metadata["image_count"] = len(items)
+        revised_prompts = [
+            item.get("revised_prompt")
+            for item in items
+            if isinstance(item, dict) and item.get("revised_prompt")
+        ]
+        if revised_prompts:
+            metadata["revised_prompts"] = revised_prompts
+    return metadata
 
 
 def list_models(config, resolve_endpoint, canonicalize_model, default_model, provider_openai="openai", default_provider="google-ai-studio"):
@@ -194,6 +263,7 @@ def try_generate(
     timeout=None,
     provider_openai="openai",
     default_provider="google-ai-studio",
+    return_metadata=False,
 ):
     provider = config.get("BANANAHUB_PROVIDER", default_provider)
     payload, warnings = build_generation_payload(
@@ -214,14 +284,22 @@ def try_generate(
     )
     endpoint_resolution = resolve_endpoint(provider_base_url(config))
     warnings = endpoint_resolution["warnings"] + warnings
-    response = http_json_request(
-        "POST",
-        join_endpoint(endpoint_resolution["resolved_base_url"], "images/generations"),
-        headers=headers(config, provider_openai=provider_openai, default_provider=default_provider),
-        payload=payload,
-        timeout=request_timeout(config, override=timeout),
-    )
+    request_kwargs = {
+        "headers": headers(config, provider_openai=provider_openai, default_provider=default_provider),
+        "payload": payload,
+        "timeout": request_timeout(config, override=timeout),
+    }
+    endpoint = join_endpoint(endpoint_resolution["resolved_base_url"], "images/generations")
+    if return_metadata:
+        response, transport_metadata = http_json_request(
+            "POST", endpoint, return_metadata=True, **request_kwargs
+        )
+    else:
+        response = http_json_request("POST", endpoint, **request_kwargs)
+        transport_metadata = None
     images, error = extract_images(response)
+    if return_metadata:
+        return images, warnings, error, extract_response_metadata(response, transport_metadata)
     return images, warnings, error
 
 
@@ -239,11 +317,12 @@ def build_edit_fields(
     user=None,
     response_format=None,
 ):
+    name, gpt_image, caps = _image_options(model)
     fields = {
         "model": model,
         "prompt": prompt,
     }
-    if response_format:
+    if response_format and caps.get("response_format") is not False:
         fields["response_format"] = response_format
     if size:
         fields["size"] = size
@@ -253,13 +332,14 @@ def build_edit_fields(
         fields["background"] = background
     if output_format:
         fields["output_format"] = output_format
-    if output_compression is not None:
+    supports_compression = str(output_format or "png").lower() in {"jpeg", "webp"}
+    if output_compression is not None and (not gpt_image or supports_compression):
         fields["output_compression"] = output_compression
     if n is not None:
         fields["n"] = n
     if moderation:
         fields["moderation"] = moderation
-    if input_fidelity:
+    if input_fidelity and caps.get("input_fidelity") != "fixed_high":
         fields["input_fidelity"] = input_fidelity
     if user:
         fields["user"] = user
@@ -296,12 +376,22 @@ def try_edit(
     timeout=None,
     provider_openai="openai",
     default_provider="google-ai-studio",
+    return_metadata=False,
 ):
     endpoint_resolution = resolve_endpoint(provider_base_url(config))
     warnings = list(endpoint_resolution["warnings"])
-    if input_fidelity and str(model or "").strip() == "gpt-image-2":
-        warnings.append("`input_fidelity` is omitted for gpt-image-2 because the OpenAI API handles image inputs at high fidelity automatically.")
+    name, gpt_image, caps = _image_options(model)
+    if response_format and caps.get("response_format") is False:
+        warnings.append(f"`response_format` is omitted because {name} does not accept it.")
+    if input_fidelity and caps.get("input_fidelity") == "fixed_high":
+        warnings.append(f"`input_fidelity` is omitted for {name} because the OpenAI API handles image inputs at high fidelity automatically.")
         input_fidelity = None
+    if (
+        output_compression is not None
+        and gpt_image
+        and str(output_format or "png").lower() not in {"jpeg", "webp"}
+    ):
+        warnings.append(f"`output_compression` is omitted for {name} unless output format is jpeg or webp.")
     fields = build_edit_fields(
         model,
         prompt,
@@ -317,13 +407,21 @@ def try_edit(
         response_format=response_format,
     )
     files = build_edit_files(input_path, ref_paths=ref_paths, mask_path=mask_path)
-    response = http_multipart_request(
-        "POST",
-        join_endpoint(endpoint_resolution["resolved_base_url"], "images/edits"),
-        headers=auth_headers(config, provider_openai=provider_openai, default_provider=default_provider),
-        fields=fields,
-        files=files,
-        timeout=request_timeout(config, override=timeout),
-    )
+    request_kwargs = {
+        "headers": auth_headers(config, provider_openai=provider_openai, default_provider=default_provider),
+        "fields": fields,
+        "files": files,
+        "timeout": request_timeout(config, override=timeout),
+    }
+    endpoint = join_endpoint(endpoint_resolution["resolved_base_url"], "images/edits")
+    if return_metadata:
+        response, transport_metadata = http_multipart_request(
+            "POST", endpoint, return_metadata=True, **request_kwargs
+        )
+    else:
+        response = http_multipart_request("POST", endpoint, **request_kwargs)
+        transport_metadata = None
     images, error = extract_images(response)
+    if return_metadata:
+        return images, warnings, error, extract_response_metadata(response, transport_metadata)
     return images, warnings, error

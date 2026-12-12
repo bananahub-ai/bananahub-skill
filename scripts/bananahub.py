@@ -5,19 +5,27 @@ import argparse
 import getpass
 import json
 import os
+import random
 import re
 import subprocess
 import sys
-from datetime import datetime
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib import error as urlerror, request as urlrequest
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 try:
     from providers import chatgpt_compatible as chatgpt_provider
     import config_store
+    import gallery
     from providers import gemini as gemini_provider
     from providers import openai_images as openai_provider
+    import execution_contract
+    import generation_spec
+    import model_registry
+    import run_manifest
     import runtime_config as runtime_cfg
     from providers.common import (
         extract_error_message_from_payload as provider_extract_error_message_from_payload,
@@ -28,9 +36,13 @@ try:
     )
 except ImportError:  # pragma: no cover - supports direct import from tests with explicit module path
     from scripts.providers import chatgpt_compatible as chatgpt_provider
-    from scripts import config_store
+    from scripts import config_store, gallery
     from scripts.providers import gemini as gemini_provider
     from scripts.providers import openai_images as openai_provider
+    from scripts import execution_contract
+    from scripts import generation_spec
+    from scripts import model_registry
+    from scripts import run_manifest
     from scripts import runtime_config as runtime_cfg
     from scripts.providers.common import (
         extract_error_message_from_payload as provider_extract_error_message_from_payload,
@@ -65,7 +77,7 @@ DEFAULT_PROMPT_ARCHIVE_DIR = "bananahub-prompts"
 SKILL_LAYER_COMMANDS = {
     "optimize": {
         "description": "Optimize or translate the prompt without calling a provider.",
-        "reference": "references/optimization-pipeline.md",
+        "reference": "references/prompt-guide.md",
     },
     "templates": {
         "description": "List or inspect bundled and installed templates.",
@@ -85,23 +97,23 @@ SKILL_LAYER_COMMANDS = {
     },
     "capture-workflow": {
         "description": "Summarize the current image iteration conversation into a reusable workflow template draft.",
-        "reference": "references/template-system.md#capture-workflow--save-workflow--summarize-workflow",
+        "reference": "references/template-system.md#capture-workflow",
     },
     "save-workflow": {
         "description": "Summarize the current image iteration conversation into a reusable workflow template draft.",
-        "reference": "references/template-system.md#capture-workflow--save-workflow--summarize-workflow",
+        "reference": "references/template-system.md#capture-workflow",
     },
     "summarize-workflow": {
         "description": "Summarize the current image iteration conversation into a reusable workflow template draft.",
-        "reference": "references/template-system.md#capture-workflow--save-workflow--summarize-workflow",
+        "reference": "references/template-system.md#capture-workflow",
     },
     "test-host-imagegen": {
         "description": "Verify whether the current agent host exposes a native image generation tool.",
-        "reference": "SKILL.md#host-native-codex-image-tool",
+        "reference": "SKILL.md#host-tools",
     },
     "test-codex-imagegen": {
         "description": "Verify whether Codex exposes its built-in image generation tool.",
-        "reference": "SKILL.md#host-native-codex-image-tool",
+        "reference": "SKILL.md#host-tools",
     },
 }
 
@@ -122,9 +134,9 @@ def _handle_skill_layer_command(argv):
         "message": (
             f"`{command}` is handled by the /bananahub agent skill before provider execution. "
             f"Use `/bananahub {command} ...` in an agent session, or use `generate`, `edit`, "
-            "`models`, `check-mode`, `init`, or `config` with this runtime script."
+            "`transparent`, `models`, `check-mode`, `init`, or `config` with this runtime script."
         ),
-        "runtime_commands": ["generate", "edit", "models", "check-mode", "init", "config"],
+        "runtime_commands": ["generate", "edit", "transparent", "models", "check-mode", "init", "config"],
         "agent_actions": [
             f"Read {meta['reference']}.",
             "Resolve templates/prompts locally when possible.",
@@ -329,9 +341,9 @@ def _normalize_telemetry_event(value):
 
 
 def _telemetry_disabled():
-    """Allow local opt-out via environment flag."""
+    """Only send opted-in telemetry. The disable flag always wins."""
     raw = str(os.environ.get("BANANAHUB_DISABLE_TELEMETRY", "")).strip().lower()
-    return raw in {"1", "true", "yes", "on"}
+    return not _is_truthy(os.environ.get("BANANAHUB_TELEMETRY")) or raw in {"1", "true", "yes", "on"}
 
 
 def _load_telemetry_state(create=False):
@@ -441,7 +453,7 @@ def _track_template_usage(
 def _track_template_usage_from_args(args, event, command):
     """Track usage from optional template telemetry flags on generate/edit."""
     template_id = getattr(args, "template_id", None)
-    if not template_id or getattr(args, "no_telemetry", False):
+    if not template_id or getattr(args, "no_telemetry", False) or _telemetry_disabled():
         return None
 
     return _track_template_usage(
@@ -487,8 +499,7 @@ def _resolve_default_model(config, cli_model=None):
     return config_store.resolve_default_model(
         config,
         cli_model=cli_model,
-        default_by_provider=DEFAULT_MODEL_BY_PROVIDER,
-        default_model=DEFAULT_MODEL,
+        default_model=_provider_default_model(config.get("BANANAHUB_PROVIDER")),
     )
 
 def _load_explicit_config(path):
@@ -525,7 +536,9 @@ def _write_persisted_config(data):
 
 def _apply_command_provider_override(config, provider):
     """Apply a command-scoped provider override after config loading."""
-    return config_store.apply_command_provider_override(config, provider)
+    return config_store.apply_command_provider_override(
+        config, provider, environment=os.environ
+    )
 
 def load_config(config_file=None):
     """Load API config with a profile-first priority chain:
@@ -536,27 +549,20 @@ def load_config(config_file=None):
     Set BANANAHUB_ENV_OVERRIDE=1 when env vars should override persisted profile fields.
     """
     config, _, _, _, _ = _load_merged_config(config_file=config_file)
+    return config
+
+
+def _load_command_config(args):
+    # The default profile may be incomplete while the requested route is configured.
+    config = _apply_command_provider_override(
+        load_config(getattr(args, "config", None)), getattr(args, "provider", None)
+    )
     errors = _config_validation_errors(config)
     if errors:
-        sources = [
-            f"  --config <file>",
-            f"  {SKILL_CONFIG_PATH}",
-            f"  env vars fill missing fields by default",
-            f"  env {runtime_cfg.ENV_OVERRIDE_FLAG}=1 to override persisted profile fields",
-            f"  env OPENAI_API_KEY / OPENAI_BASE_URL",
-            f"  env GEMINI_API_KEY / GOOGLE_API_KEY",
-            f"  env BANANAHUB_PROVIDER / BANANAHUB_AUTH_MODE / BANANAHUB_MODEL",
-            f"  env GOOGLE_GEMINI_BASE_URL / GEMINI_BASE_URL / BANANAHUB_BASE_URL",
-            f"  env GOOGLE_CLOUD_PROJECT / GOOGLE_CLOUD_LOCATION",
-        ]
-        print(json.dumps({
-            "status": "error",
-            "error": errors[0],
-            "details": errors,
-            "searched": sources,
-        }, ensure_ascii=False))
+        print(json.dumps({"status": "error", "error": errors[0], "errors": errors,
+                          "error_type": "invalid_config", "hint": "Run config doctor --json for this provider."},
+                         ensure_ascii=False))
         sys.exit(1)
-
     return config
 
 
@@ -583,7 +589,7 @@ def get_client(config):
         sys.exit(1)
 
     if provider == PROVIDER_VERTEX_AI:
-        client_kwargs = {"vertexai": True}
+        client_kwargs = {"vertexai": True, "http_options": {"timeout": 300_000, "retry_options": {"attempts": 1}}}
         if auth_mode == AUTH_MODE_API_KEY:
             client_kwargs["api_key"] = api_key
         else:
@@ -594,7 +600,7 @@ def get_client(config):
         return genai.Client(**client_kwargs)
 
     endpoint_resolution = _resolve_genai_endpoint(base_url)
-    http_options = {"api_version": endpoint_resolution["api_version"]}
+    http_options = {"api_version": endpoint_resolution["api_version"], "timeout": 300_000, "retry_options": {"attempts": 1}}
     if base_url:
         http_options["base_url"] = endpoint_resolution["resolved_base_url"]
 
@@ -777,6 +783,7 @@ def _openai_try_generate(
     user=None,
     response_format=None,
     timeout=None,
+    return_metadata=False,
 ):
     """Attempt image generation against an OpenAI-compatible endpoint."""
     return openai_provider.try_generate(
@@ -796,6 +803,7 @@ def _openai_try_generate(
         user=user,
         response_format=response_format,
         timeout=timeout,
+        return_metadata=return_metadata,
         provider_openai=PROVIDER_OPENAI,
         default_provider=DEFAULT_PROVIDER,
     )
@@ -822,6 +830,7 @@ def _openai_try_edit(
     user=None,
     response_format=None,
     timeout=None,
+    return_metadata=False,
 ):
     """Attempt OpenAI-native image editing via multipart Images API."""
     return openai_provider.try_edit(
@@ -843,9 +852,34 @@ def _openai_try_edit(
         user=user,
         response_format=response_format,
         timeout=timeout,
+        return_metadata=return_metadata,
         provider_openai=PROVIDER_OPENAI,
         default_provider=DEFAULT_PROVIDER,
     )
+
+
+def _unpack_provider_result(result):
+    """Accept legacy triples and metadata-aware provider quadruples."""
+    if isinstance(result, tuple) and len(result) == 4:
+        return result
+    images, warnings, error = result
+    return images, warnings, error, {}
+
+
+def _unpack_gemini_generate_result(result):
+    """Accept legacy Gemini pairs and metadata-aware triples."""
+    if isinstance(result, tuple) and len(result) == 3:
+        return result
+    image_part, error = result
+    return image_part, error, {}
+
+
+def _unpack_gemini_edit_result(result):
+    """Accept legacy Gemini triples and metadata-aware quadruples."""
+    if isinstance(result, tuple) and len(result) == 4:
+        return result
+    image_part, text_parts, error = result
+    return image_part, text_parts, error, {}
 
 def _provider_healthcheck(config):
     """Run a low-cost provider-aware healthcheck."""
@@ -893,6 +927,23 @@ def _dependency_status_for_provider(provider):
 
 def _missing_dependency_packages(provider):
     return [name for name, present in _dependency_status_for_provider(provider).items() if not present]
+
+
+def _require_runtime_dependencies(runtime_support):
+    missing = _missing_dependency_packages(runtime_support["provider"])
+    if runtime_support["transport"] == "gemini-interactions":
+        missing = [pkg for pkg in missing if pkg != "google-genai"]
+    if not missing:
+        return
+    command = " ".join(_dependency_install_command(missing))
+    print(json.dumps({
+        "status": "error",
+        "error": "Missing runtime dependencies: " + ", ".join(missing),
+        "error_type": "missing_dependency",
+        "install_command": command,
+        "hint": "Run init --install-deps before making a billable image request.",
+    }, ensure_ascii=False))
+    sys.exit(1)
 
 
 def _dependency_install_command(packages):
@@ -1021,10 +1072,20 @@ def _build_init_checks(config, resolved_from, config_sources, explicit_resolved_
     return checks
 
 
+def _quickset_example(provider):
+    command = (f"python3 scripts/bananahub.py config quickset --provider {provider} "
+               f"--profile {_default_profile_for_provider(provider)} --default-profile")
+    if provider == PROVIDER_VERTEX_AI:
+        return command + " --auth-mode adc --project <gcp-project> --location global"
+    if provider.endswith("-compatible"):
+        command += " --base-url <base_url>"
+    return command + f" --api-key <api_key> --model {_provider_default_model(provider)}"
+
+
 def _init_setup_guide(diagnosis=None):
     diagnosis = diagnosis or {}
     return {
-        "summary": "Connect an image API by persisting a provider profile. GPT Image 2 is the recommended default; choose another provider only if that is the image channel you already use.",
+        "summary": "Connect the image provider you use by saving a profile.",
         "recommended": "Ask the user for the provider-required fields, then run the matching config quickset command.",
         "human_terminal_fallback": "python3 scripts/bananahub.py init --wizard",
         "config_path": str(SKILL_CONFIG_PATH),
@@ -1034,14 +1095,8 @@ def _init_setup_guide(diagnosis=None):
             "human_terminal_init_wizard",
         ],
         "default_provider": DEFAULT_PROVIDER,
-        "default_model": DEFAULT_MODEL,
-        "commands": [
-            "python3 scripts/bananahub.py config quickset --provider openai-compatible --profile gpt --default-profile --base-url <openai-compatible-base-url> --api-key <api-key> --model gpt-image-2",
-            "python3 scripts/bananahub.py config quickset --provider openai --profile gpt --default-profile --api-key <openai-api-key> --model gpt-image-2",
-            "python3 scripts/bananahub.py config quickset --provider google-ai-studio --profile nano --default-profile --api-key <google-api-key> --model gemini-3-pro-image-preview",
-            "python3 scripts/bananahub.py config quickset --provider gemini-compatible --profile nano --default-profile --base-url <gemini-compatible-base-url> --api-key <api-key> --model gemini-3-pro-image-preview",
-            "python3 scripts/bananahub.py config quickset --provider vertex-ai --profile vertex --default-profile --auth-mode adc --project <gcp-project> --location global",
-        ],
+        "default_model": _provider_default_model(DEFAULT_PROVIDER),
+        "commands": [_quickset_example(provider) for provider in model_registry.active_registry()[0]["providers"]],
         "agent_notes": diagnosis.get("agent_notes") or [
             "Ask which provider/channel the user already has before asking for credentials.",
             "Agents should use config quickset for non-interactive profile persistence.",
@@ -1102,7 +1157,7 @@ def _prompt_api_key(prompt="API key (hidden; stored locally)"):
 
 def _run_init_wizard(args):
     choices = [
-        (PROVIDER_OPENAI_COMPATIBLE, "OpenAI-compatible image gateway (recommended, GPT Image 2)"),
+        (PROVIDER_OPENAI_COMPATIBLE, "OpenAI-compatible image gateway"),
         (PROVIDER_OPENAI, "OpenAI official GPT Image API"),
         (PROVIDER_GOOGLE_AI_STUDIO, "Google AI Studio / Gemini"),
         (PROVIDER_GEMINI_COMPATIBLE, "Gemini-compatible gateway"),
@@ -1110,7 +1165,7 @@ def _run_init_wizard(args):
         (PROVIDER_CHATGPT_COMPATIBLE, "Chat/completions endpoint that returns images"),
     ]
     print("BananaHub setup")
-    print("Default: GPT Image 2 through an OpenAI-compatible image endpoint.")
+    print(f"Default: {_provider_default_model(DEFAULT_PROVIDER)} through {DEFAULT_PROVIDER}.")
     provider = _normalize_provider(args.provider) if getattr(args, "provider", None) else _prompt_choice(
         "Which image channel do you already have?",
         choices,
@@ -1197,7 +1252,7 @@ def _run_init_wizard(args):
         print(f"! Dependency install failed: {exc}")
 
     if not getattr(args, "skip_test", False):
-        effective_config = _apply_command_provider_override(load_config(getattr(args, "config", None)), None)
+        effective_config = _load_command_config(args)
         try:
             healthcheck = _provider_healthcheck(effective_config)
             print(f"✓ Healthcheck: {healthcheck['mode']} — {healthcheck['response']}")
@@ -1322,7 +1377,7 @@ def _default_profile_for_provider(provider):
 
 
 def _provider_default_model(provider):
-    return DEFAULT_MODEL_BY_PROVIDER.get(provider, DEFAULT_MODEL)
+    return model_registry.provider_default_model(provider or DEFAULT_PROVIDER)
 
 
 def _provider_required_fields(provider, auth_mode=AUTH_MODE_API_KEY):
@@ -1374,6 +1429,36 @@ def _has_provider_base_url(config, provider):
     return True
 
 
+_PERSISTED_API_KEY_FIELDS = {
+    "api_key",
+    "google_api_key",
+    "gemini_api_key",
+    "openai_api_key",
+    "chatgpt_api_key",
+}
+_PERSISTED_BASE_URL_FIELDS = {
+    "base_url",
+    "gemini_base_url",
+    "openai_base_url",
+    "chatgpt_base_url",
+}
+_PERSISTED_PROVIDER_SCOPED_FIELDS = {
+    "transport",
+    "auth_mode",
+    "model",
+    "project",
+    "location",
+    "use_vertexai",
+    "chatgpt_user_agent",
+    "chatgpt_referer",
+} | _PERSISTED_API_KEY_FIELDS | _PERSISTED_BASE_URL_FIELDS
+
+
+def _clear_persisted_provider_state(target_config):
+    for field in _PERSISTED_PROVIDER_SCOPED_FIELDS:
+        target_config.pop(field, None)
+
+
 def _apply_config_updates(
     persisted_config,
     provider=None,
@@ -1398,6 +1483,9 @@ def _apply_config_updates(
     normalized_provider = None
     if provider:
         normalized_provider = _normalize_provider(provider)
+        existing_provider = target_config.get("provider")
+        if existing_provider and _normalize_provider(existing_provider) != normalized_provider:
+            _clear_persisted_provider_state(target_config)
         target_config["provider"] = normalized_provider
     else:
         existing_provider = target_config.get("provider")
@@ -1410,6 +1498,8 @@ def _apply_config_updates(
 
     if api_key:
         key_provider = effective_provider or PROVIDER_GOOGLE_AI_STUDIO
+        for field in _PERSISTED_API_KEY_FIELDS:
+            target_config.pop(field, None)
         target_config[_api_key_field_for_provider(key_provider)] = str(api_key).strip()
 
     if clear_model:
@@ -1440,18 +1530,26 @@ def _apply_config_updates(
             target_config.pop("location", None)
 
     if clear_base_url:
-        target_config.pop("base_url", None)
-        target_config.pop("openai_base_url", None)
-        target_config.pop("chatgpt_base_url", None)
+        for field in _PERSISTED_BASE_URL_FIELDS:
+            target_config.pop(field, None)
     elif base_url is not None:
         normalized_base_url = _normalize_base_url(base_url)
         if normalized_base_url:
             url_provider = effective_provider or PROVIDER_GEMINI_COMPATIBLE
+            for field in _PERSISTED_BASE_URL_FIELDS:
+                target_config.pop(field, None)
             target_config[_base_url_field_for_provider(url_provider)] = normalized_base_url
         else:
-            target_config.pop("base_url", None)
-            target_config.pop("openai_base_url", None)
-            target_config.pop("chatgpt_base_url", None)
+            for field in _PERSISTED_BASE_URL_FIELDS:
+                target_config.pop(field, None)
+
+    if provider and base_url is None and effective_provider in {
+        PROVIDER_GOOGLE_AI_STUDIO,
+        PROVIDER_VERTEX_AI,
+        PROVIDER_OPENAI,
+    }:
+        for field in _PERSISTED_BASE_URL_FIELDS:
+            target_config.pop(field, None)
 
     if "provider" not in target_config:
         target_config["provider"] = (
@@ -1469,15 +1567,23 @@ def _apply_config_updates(
 
 def _validate_persisted_target_config(target_config):
     provider = target_config.get("provider")
-    if provider == PROVIDER_GEMINI_COMPATIBLE and not target_config.get("base_url"):
+    has_gemini_base_url = bool(target_config.get("base_url") or target_config.get("gemini_base_url"))
+    has_openai_base_url = bool(
+        target_config.get("openai_base_url")
+        or target_config.get("base_url")
+        or target_config.get("gemini_base_url")
+    )
+    if provider == PROVIDER_GEMINI_COMPATIBLE and not has_gemini_base_url:
         return "provider 'gemini-compatible' requires a base_url. Use --base-url or switch --provider google-ai-studio."
-    if provider == PROVIDER_OPENAI_COMPATIBLE and not (target_config.get("base_url") or target_config.get("openai_base_url")):
+    if provider == PROVIDER_OPENAI_COMPATIBLE and not has_openai_base_url:
         return "provider 'openai-compatible' requires a base_url. Use --base-url to point at an OpenAI-compatible endpoint."
     if provider == PROVIDER_CHATGPT_COMPATIBLE and not target_config.get("chatgpt_base_url"):
         return "provider 'chatgpt-compatible' requires --base-url or chatgpt_base_url."
-    if provider == PROVIDER_GOOGLE_AI_STUDIO and target_config.get("base_url"):
+    if provider == PROVIDER_OPENAI and has_openai_base_url:
+        return "provider 'openai' uses the official OpenAI endpoint and cannot keep a custom base_url. Use --clear-base-url or switch --provider openai-compatible."
+    if provider == PROVIDER_GOOGLE_AI_STUDIO and has_gemini_base_url:
         return "provider 'google-ai-studio' cannot keep a custom base_url. Use --clear-base-url or switch --provider gemini-compatible."
-    if provider == PROVIDER_VERTEX_AI and target_config.get("base_url"):
+    if provider == PROVIDER_VERTEX_AI and has_gemini_base_url:
         return "provider 'vertex-ai' does not use base_url in this runtime. Clear it or switch provider."
     return None
 
@@ -1673,30 +1779,7 @@ def _diagnose_config_state(config, resolved_from=None, config_sources=None, expl
     ignored_config_sources = _inactive_config_sources(config, resolved_from)
 
     if missing_fields:
-        if provider == PROVIDER_OPENAI_COMPATIBLE:
-            suggested_commands.append(
-                "python3 scripts/bananahub.py config quickset --provider openai-compatible --profile gpt --default-profile --base-url <base_url> --api-key <api_key> --model gpt-image-2"
-            )
-        elif provider == PROVIDER_OPENAI:
-            suggested_commands.append(
-                "python3 scripts/bananahub.py config quickset --provider openai --profile gpt --default-profile --api-key <api_key> --model gpt-image-2"
-            )
-        elif provider == PROVIDER_CHATGPT_COMPATIBLE:
-            suggested_commands.append(
-                "python3 scripts/bananahub.py config quickset --provider chatgpt-compatible --profile chat --default-profile --base-url <base_url> --api-key <api_key> --model gpt-5.4"
-            )
-        elif provider == PROVIDER_VERTEX_AI:
-            suggested_commands.append(
-                "python3 scripts/bananahub.py config quickset --provider vertex-ai --profile vertex --default-profile --auth-mode adc --project <gcp-project> --location global"
-            )
-        elif provider == PROVIDER_GEMINI_COMPATIBLE:
-            suggested_commands.append(
-                "python3 scripts/bananahub.py config quickset --provider gemini-compatible --profile nano --default-profile --base-url <base_url> --api-key <api_key> --model gemini-3-pro-image-preview"
-            )
-        else:
-            suggested_commands.append(
-                "python3 scripts/bananahub.py config quickset --provider google-ai-studio --profile nano --default-profile --api-key <api_key> --model gemini-3-pro-image-preview"
-            )
+        suggested_commands.append(_quickset_example(provider))
     elif missing_dependencies:
         suggested_commands.append(" ".join(_dependency_install_command(missing_dependencies)))
     else:
@@ -1744,7 +1827,7 @@ def _diagnose_config_state(config, resolved_from=None, config_sources=None, expl
             "If the user chooses direct entry or already pasted a key, write it with config quickset --api-key-stdin and do not echo it back.",
             "If the user does not want secrets in chat, provide the quickset command with placeholders for their local terminal.",
             "Use init --wizard only as a human-terminal fallback.",
-            "GPT Image 2 is the recommended default model; preserve an explicit provider/model the user already configured.",
+            "Keep the configured model or use the registry default for that provider.",
             "Persisted profiles take precedence over environment variables by default; env vars fill missing fields unless BANANAHUB_ENV_OVERRIDE=1 is set.",
             "Treat ignored_config_sources as informational only; they are not active for this provider.",
             "Install missing dependencies locally before attempting provider calls.",
@@ -1837,11 +1920,11 @@ def cmd_check_mode(args):
     elif host_native_available:
         mode = "host-native"
         recommendation = "delegate-to-host-image-tool"
-        summary = "Host-native mode: BananaHub should optimize/render the prompt, then hand it to the host image tool."
+        summary = "Host-native mode. Send the request directly to the available host image tool."
     else:
         mode = "prompt-only"
-        recommendation = "archive-and-return-prompt"
-        summary = "Prompt-only advisor mode: BananaHub can still optimize, template, and archive prompts, but cannot call an image provider."
+        recommendation = "return-prompt"
+        summary = "No image tool is configured. Return a usable prompt or set up a provider."
 
     response = {
         "status": "ok",
@@ -1868,19 +1951,21 @@ def cmd_check_mode(args):
         "capability_layers": {
             "skill_workflow_cross_model": [
                 "prompt_optimization",
-                "translation_policy",
-                "conservative_enhancement",
                 "prompt_archiving",
                 "template_discovery",
                 "template_activation",
                 "host_native_delegation",
                 "prompt_only_advisor",
+                "generation_spec",
+                "derived_transparency_postprocess",
+                "local_image_eval",
+                "run_manifest",
             ],
             "provider_or_model_scoped": [
                 "image_edit",
                 "mask_edit",
                 "multi_reference",
-                "transparent_background",
+                "native_transparency",
                 "custom_size",
                 "native_quality",
                 "output_format",
@@ -1905,6 +1990,7 @@ def cmd_check_mode(args):
                 "This is a skill-layer delegation channel, not a Python runtime provider.",
                 "It usually requires no BananaHub API key because the host client owns the image tool authentication.",
                 "Advanced provider options such as exact size, mask edit, native quality, and output format may not be controllable through the host tool.",
+                "Transparent PNG delivery remains available when the host can generate a uniform solid matte; run the transparent subcommand afterward.",
             ],
         },
     }
@@ -1912,46 +1998,23 @@ def cmd_check_mode(args):
     print(json.dumps(response, ensure_ascii=False, indent=2 if getattr(args, "pretty", False) else None))
 
 
-IMAGE_KEYWORDS = {"image", "imagen"}
-DEFAULT_MODEL = "gpt-image-2"
-DEFAULT_MODEL_BY_PROVIDER = {
-    PROVIDER_GOOGLE_AI_STUDIO: "gemini-3-pro-image-preview",
-    PROVIDER_GEMINI_COMPATIBLE: "gemini-3-pro-image-preview",
-    PROVIDER_VERTEX_AI: "gemini-3-pro-image-preview",
-    PROVIDER_OPENAI: "gpt-image-2",
-    PROVIDER_OPENAI_COMPATIBLE: "gpt-image-2",
-    PROVIDER_CHATGPT_COMPATIBLE: "gpt-5.4",
-}
-MODEL_ALIASES = {
-    "nano-banana": "gemini-2.5-flash-image",
-    "nano-banana-1": "gemini-2.5-flash-image",
-    "nano-banana-pro": "gemini-3-pro-image-preview",
-    "nano-banana-pro-preview": "gemini-3-pro-image-preview",
-    "nano-banana-2": "gemini-3.1-flash-image-preview",
-    "gpt-image2": "gpt-image-2",
-    "gpt image 2": "gpt-image-2",
-    "gpt-image15": "gpt-image-1.5",
-    "gpt image 1.5": "gpt-image-1.5",
-    "gpt image": "gpt-image-1",
-}
-NATIVE_IMAGE_SIZES = ("1K", "2K", "4K")
-
-# Ordered fallback chain: try these models in sequence when the requested model fails
-MODEL_FALLBACK_CHAIN = [
-    "gemini-3-pro-image-preview",
-    "gemini-3.1-flash-image-preview",
-    "gemini-2.5-flash-image",
-    # Keep the old model as the final legacy fallback for older accounts.
-    "gemini-2.0-flash-preview-image-generation",
-]
-OPENAI_MODEL_FALLBACK_CHAIN = [
-    "gpt-image-2",
-    "gpt-image-1.5",
-    "gpt-image-1",
-]
+IMAGE_KEYWORDS = {"image", "nano-banana"}
+DEFAULT_MODEL = _provider_default_model(DEFAULT_PROVIDER)  # Legacy module attribute.
 
 # HTTP status codes that trigger fallback (server-side, not user's fault)
-FALLBACK_STATUS_CODES = {"500", "502", "503", "504", "UNAVAILABLE", "INTERNAL", "OVERLOADED"}
+FALLBACK_STATUS_CODES = {
+    "408",
+    "409",
+    "429",
+    "500",
+    "502",
+    "503",
+    "504",
+    "UNAVAILABLE",
+    "INTERNAL",
+    "OVERLOADED",
+    "RATE_LIMITED",
+}
 TRANSIENT_NETWORK_ERROR_MARKERS = {
     "REMOTE END CLOSED CONNECTION WITHOUT RESPONSE",
     "REMOTEDISCONNECTED",
@@ -1982,25 +2045,25 @@ NON_RETRYABLE_ERROR_MARKERS = {
     "MODERATION",
 }
 
-FALLBACK_MODELS = [
-    {"id": "gemini-3-pro-image-preview", "display_name": "Gemini 3 Pro Image Preview", "default": True},
-    {"id": "gemini-3.1-flash-image-preview", "display_name": "Gemini 3.1 Flash Image Preview", "default": False},
-    {"id": "gemini-2.5-flash-image", "display_name": "Gemini 2.5 Flash Image", "default": False},
-    {"id": "gemini-2.0-flash-preview-image-generation", "display_name": "Gemini 2.0 Flash Image Generation", "default": False},
-]
-OPENAI_FALLBACK_MODELS = [
-    {"id": "gpt-image-2", "display_name": "GPT Image 2", "default": True},
-    {"id": "gpt-image-1.5", "display_name": "GPT Image 1.5", "default": False},
-    {"id": "gpt-image-1", "display_name": "GPT Image 1", "default": False},
-]
-CHATGPT_FALLBACK_MODELS = [
-    {"id": "gpt-5.4", "display_name": "GPT 5.4 Chat Image", "default": True},
-]
+def _static_models_for_provider(provider):
+    default_model = _provider_default_model(provider)
+    entries = []
+    for model_id, entry in model_registry.active_registry()[0]["models"].items():
+        if provider not in entry.get("providers", []) or entry.get("lifecycle", {}).get("status") == "retired":
+            continue
+        entries.append({
+            "id": model_id,
+            "display_name": entry.get("display_name", model_id),
+            "default": model_id == default_model,
+            "lifecycle": entry.get("lifecycle", {}),
+            "capabilities": model_registry.validate_request(provider, model_id, "generate", {})["capabilities"],
+        })
+    return entries
 
 
 def _canonicalize_model(model):
     """Map known aliases to the canonical model id used by the runtime."""
-    return MODEL_ALIASES.get((model or "").strip(), (model or "").strip())
+    return model_registry.canonicalize_model(model) or ""
 
 
 def _dedupe_preserve_order(items):
@@ -2020,7 +2083,7 @@ def _normalize_image_size(value):
     if not value:
         return None
     normalized = value.strip().upper()
-    if normalized in NATIVE_IMAGE_SIZES:
+    if normalized in model_registry.preset_edges():
         return normalized
     return None
 
@@ -2048,7 +2111,7 @@ def _resolve_image_request_options(args):
     if explicit_image_size:
         native_image_size = _normalize_image_size(explicit_image_size)
         if not native_image_size:
-            supported = ", ".join(NATIVE_IMAGE_SIZES)
+            supported = ", ".join(model_registry.preset_edges())
             raise ValueError(
                 f"Invalid --image-size value: {explicit_image_size}. "
                 f"Use one of: {supported}."
@@ -2085,7 +2148,7 @@ def _resolve_image_request_options(args):
                 f"`--size {legacy_size}` is treated as post-processing resize. Prefer `--resize {legacy_size}`."
             )
         else:
-            supported = ", ".join(NATIVE_IMAGE_SIZES)
+            supported = ", ".join(model_registry.preset_edges())
             raise ValueError(
                 f"Invalid --size value: {legacy_size}. Use one of {supported} for native image size "
                 "or WxH for post-processing resize."
@@ -2111,8 +2174,56 @@ def _add_template_telemetry_flags(parser):
     parser.add_argument("--no-telemetry", action="store_true", help="Disable best-effort template telemetry for this run")
 
 
+def _add_execution_contract_flags(parser):
+    """Attach GenerationSpec, delivery, acceptance, and manifest controls."""
+    parser.add_argument("--spec", help="GenerationSpec JSON file; explicit CLI flags take precedence")
+    parser.add_argument("--target-use", help="Intended delivery context, e.g. catalog, social, print, or UI")
+    parser.add_argument(
+        "--privacy",
+        choices=sorted(generation_spec.PRIVACY_CLASSES),
+        help="Privacy class used for local manifest redaction (default: internal)",
+    )
+    parser.add_argument("--exact-text", action="append", help="Exact visible text constraint; repeat as needed")
+    parser.add_argument("--must-keep", action="append", help="Invariant that must remain unchanged; repeat as needed")
+    parser.add_argument("--must-avoid", action="append", help="Forbidden element or outcome; repeat as needed")
+    parser.add_argument("--approved-baseline", help="Accepted workflow baseline identifier or path")
+    parser.add_argument("--allowed-delta", help="The only approved change for this workflow iteration")
+    parser.add_argument("--acceptance-gate", action="append", help="Hard acceptance gate; repeat as needed")
+    parser.add_argument(
+        "--transparency-mode",
+        choices=sorted(generation_spec.TRANSPARENCY_MODES),
+        help="Transparent delivery mode: auto, native, or derived-solid-key",
+    )
+    parser.add_argument("--matte-color", help="Solid key color for derived transparency, e.g. #00FF00")
+    parser.add_argument("--matte-tolerance", type=float, help="Per-channel solid-key removal tolerance (0-255)")
+    parser.add_argument("--matte-feather", type=float, help="Alpha edge feather radius in pixels (0-64)")
+    manifests = parser.add_mutually_exclusive_group()
+    manifests.add_argument("--manifest", help="Write a run manifest to this path")
+    manifests.add_argument("--save-manifest", action="store_true", help="Write <output>.bananahub.json (automatic with --spec)")
+    manifests.add_argument("--no-manifest", action="store_true", help="Suppress the spec manifest")
+    fallback = parser.add_mutually_exclusive_group()
+    fallback.add_argument("--fallback", action="store_false", dest="no_fallback", help="Allow same-provider model fallback on transient errors")
+    fallback.add_argument("--no-fallback", action="store_true", help="Keep the selected model (default)")
+    parser.set_defaults(no_fallback=True)
+    parser.add_argument("--retries", type=int, default=0, help="Additional calls per model on transient errors (default 0)")
+    parser.add_argument("--quality-retries", type=int, default=0, help="Additional calls per model on recoverable delivery errors (default 0)")
+    parser.add_argument(
+        "--strict-acceptance",
+        action="store_true",
+        help="Exit non-zero when any hard gate still requires manual review",
+    )
+    parser.add_argument(
+        "--allow-unknown-capabilities",
+        action="store_true",
+        help="Explicitly attempt required features that a compatible endpoint has not verified",
+    )
+
+
 def _is_server_error(exception):
     """Check if an exception is a transient server/network error eligible for retry or fallback."""
+    retryable = getattr(exception, "retryable", None)
+    if retryable is not None:
+        return bool(retryable)
     msg = str(exception).upper()
     if any(marker in msg for marker in NON_RETRYABLE_ERROR_MARKERS):
         return False
@@ -2121,39 +2232,152 @@ def _is_server_error(exception):
     )
 
 
-def _fallback_chain_for_provider(provider):
-    """Return the provider-family fallback chain without crossing providers."""
-    if provider in {PROVIDER_OPENAI, PROVIDER_OPENAI_COMPATIBLE}:
-        return OPENAI_MODEL_FALLBACK_CHAIN
-    if provider == PROVIDER_CHATGPT_COMPATIBLE:
-        return ["gpt-5.4"]
-        return OPENAI_MODEL_FALLBACK_CHAIN
-    return MODEL_FALLBACK_CHAIN
+RETRYABLE_QUALITY_GATES = {
+    "alpha_present",
+    "dimensions_match",
+    "edit_change_fraction_within_limit",
+    "fully_transparent_background_present",
+    "image_decodes",
+    "matte_residue_within_limit",
+    "native_image_size_matches",
+    "opaque_delivery",
+    "output_count_matches",
+    "transparent_area_sufficient",
+    "transparent_background_reaches_edge",
+    "visible_content_present",
+}
 
 
-def _get_fallback_models(current_model, provider=None):
-    """Return fallback models to try after current_model fails within one provider family."""
-    current_model = _canonicalize_model(current_model)
-    chain = _fallback_chain_for_provider(provider or DEFAULT_PROVIDER)
-    if current_model in chain:
-        idx = chain.index(current_model)
-        return chain[idx + 1:]
-    return [m for m in chain if m != current_model]
+class _QualityGateError(RuntimeError):
+    """A provider candidate failed deterministic gates that another attempt may fix."""
+
+    def __init__(self, failed_gates):
+        self.failed_gates = sorted(set(failed_gates))
+        super().__init__(
+            "Generated candidate failed retryable quality gates: "
+            + ", ".join(self.failed_gates)
+        )
+
+    def as_dict(self):
+        return {
+            "message": str(self),
+            "failed_gates": self.failed_gates,
+            "retryable": True,
+        }
 
 
-def _fallback_models_for_provider(provider):
-    if provider == PROVIDER_CHATGPT_COMPATIBLE:
-        return CHATGPT_FALLBACK_MODELS
-    if provider in {PROVIDER_OPENAI, PROVIDER_OPENAI_COMPATIBLE}:
-        return OPENAI_FALLBACK_MODELS
-    return FALLBACK_MODELS
+class _ProviderResultError(RuntimeError):
+    """A completed provider response did not contain an acceptable image."""
+
+    retryable = False
+
+    def __init__(self, message, *, metadata=None, warnings=None):
+        super().__init__(str(message))
+        self.metadata = metadata or {}
+        self.warnings = list(warnings or [])
+
+    def as_dict(self):
+        result = {"message": str(self), "retryable": False}
+        if self.metadata:
+            result["response_metadata"] = self.metadata
+        if self.warnings:
+            result["warnings"] = self.warnings
+        return result
+
+
+def _retryable_quality_gate_ids(evaluation):
+    failed = set()
+    groups = [evaluation.get("batch_gates") or []]
+    groups.extend(
+        output.get("hard_gates") or []
+        for output in evaluation.get("outputs") or []
+        if isinstance(output, dict)
+    )
+    for gates in groups:
+        for gate in gates:
+            if (
+                isinstance(gate, dict)
+                and gate.get("status") == "fail"
+                and gate.get("id") in RETRYABLE_QUALITY_GATES
+            ):
+                failed.add(gate["id"])
+    return sorted(failed)
+
+
+def _is_delivery_retryable_error(exception):
+    """Return whether a generated artifact failed a recoverable local quality step."""
+    if isinstance(exception, _QualityGateError):
+        return True
+    return exception.__class__.__name__ == "BackgroundRemovalError" and hasattr(
+        exception, "metrics"
+    )
+
+
+def _attempt_error_record(model, exception, attempt, *, retrying=False, delay_s=None):
+    delivery_error = _is_delivery_retryable_error(exception)
+    record = {
+        "model": model,
+        "attempt": int(attempt) + 1,
+        "status": "retrying" if retrying else "failed",
+        "phase": "quality" if delivery_error else "provider",
+        "error": str(exception)[:150],
+        "error_details": _structured_exception(exception),
+    }
+    if delay_s is not None:
+        record["delay_s"] = delay_s
+    return record
+
+
+def _attempt_success_record(model, attempt):
+    return {
+        "model": model,
+        "attempt": int(attempt) + 1,
+        "status": "succeeded",
+        "phase": "complete",
+    }
+
+
+def _attempt_preflight_record(model, message):
+    return {
+        "model": model,
+        "attempt": 0,
+        "status": "skipped",
+        "phase": "preflight",
+        "error_type": "capability_validation",
+        "error": str(message),
+    }
+
+
+def _same_image_transport(provider, first, second):
+    return model_registry.transport(provider, first) == model_registry.transport(provider, second)
+
+
+def _get_fallback_models(current_model, provider=None, **options):
+    return model_registry.fallback_candidates(provider or DEFAULT_PROVIDER, current_model, **options)
+
+
+def _local_models(args):
+    try:
+        if args.refresh:
+            if args.model or args.requires or args.provider:
+                raise ValueError("Run --refresh separately from model filters")
+            model_registry.refresh_registry(args.refresh)
+        data, source = model_registry.active_registry()
+        rows = model_registry.catalog(args.provider, args.model, args.requires or [], data)
+        print(json.dumps({"status": "ok", "source": source, "updated": data["updated"],
+                          "version": data["version"], "models": rows}, ensure_ascii=False))
+    except (ValueError, TypeError, OSError, KeyError, AttributeError, RecursionError) as exc:
+        print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False))
+        sys.exit(1)
 
 
 def cmd_models(args):
-    """List available image generation models from the API, with fallback."""
-    config = _apply_command_provider_override(load_config(getattr(args, "config", None)), getattr(args, "provider", None))
+    """Separate offline capability lookup from credentialed provider discovery."""
+    if any(getattr(args, field, None) for field in ("local", "model", "requires", "refresh")):
+        return _local_models(args)
+    config = _load_command_config(args)
     runtime_support = _runtime_support_status(config)
-    provider_fallback_models = _fallback_models_for_provider(runtime_support["provider"])
+    provider_fallback_models = _static_models_for_provider(runtime_support["provider"])
     try:
         if runtime_support["provider"] == PROVIDER_CHATGPT_COMPATIBLE:
             print(json.dumps({"status": "ok", "source": "static", "models": provider_fallback_models}, ensure_ascii=False))
@@ -2161,7 +2385,8 @@ def cmd_models(args):
 
         if runtime_support["transport"] == TRANSPORT_OPENAI_REST:
             models = _list_openai_models(config)
-            filtered = [m for m in models if any(kw in m["id"].lower() for kw in IMAGE_KEYWORDS)]
+            known = model_registry.active_registry()[0]["models"]
+            filtered = [m for m in models if m["id"] in known or any(kw in m["id"].lower() for kw in IMAGE_KEYWORDS)]
             if filtered:
                 models = filtered
             elif not models:
@@ -2185,7 +2410,7 @@ def cmd_models(args):
             display = m.display_name or model_id
 
             # Filter: model id or description mentions image-related keywords
-            is_image = any(kw in model_id_lower for kw in IMAGE_KEYWORDS) or any(kw in desc for kw in IMAGE_KEYWORDS)
+            is_image = model_id in model_registry.active_registry()[0]["models"] or any(kw in model_id_lower or kw in desc for kw in IMAGE_KEYWORDS)
             if not is_image:
                 continue
 
@@ -2228,18 +2453,26 @@ def cmd_models(args):
         }, ensure_ascii=False))
 
 
-def _try_edit(client, model, prompt, input_images, image_size=None):
+def _try_edit(client, model, prompt, input_images, image_size=None, return_metadata=False):
     """Attempt image editing with a single model."""
     from google.genai import types
 
-    return gemini_provider.try_edit(client, types, model, prompt, input_images, image_size=image_size)
+    return gemini_provider.try_edit(
+        client,
+        types,
+        model,
+        prompt,
+        input_images,
+        image_size=image_size,
+        return_metadata=return_metadata,
+    )
 
 def _default_output_path(prefix, model):
     """Build the default output path for generated assets."""
     output_dir = Path.cwd()
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     model_short = model.replace("gemini-", "").replace("-preview", "").replace("-image-generation", "")
-    return output_dir / f"{prefix}_{model_short}_{timestamp}.png"
+    return output_dir / f"{prefix}_{model_short}_{timestamp}_{uuid4().hex[:8]}.png"
 
 
 def _slugify_prompt(value, fallback="prompt"):
@@ -2314,17 +2547,22 @@ def _archive_prompt_for_command(args, prompt, command, metadata=None):
     )
 
 
+def _archive_actual_prompt(args, prompt, command, metadata=None):
+    """Archive the prompt used by the successful model without retrying generation on I/O failure."""
+    try:
+        return _archive_prompt_for_command(args, prompt, command, metadata=metadata), None
+    except Exception as exc:
+        return None, f"Prompt archive failed after image generation: {exc}"
+
+
 def _save_png_bytes(image_bytes, output_path, resize_dims=None):
     """Persist image bytes as PNG, optionally resizing first."""
-    from PIL import Image
-    import io
-
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    image = Image.open(io.BytesIO(image_bytes))
-    if resize_dims:
-        image = image.resize(resize_dims, Image.LANCZOS)
-    image.save(str(output_path), "PNG")
-    return image
+    return _save_image_bytes(
+        image_bytes,
+        output_path,
+        resize_dims=resize_dims,
+        output_format="png",
+    )
 
 
 def _provider_output_format(args):
@@ -2343,609 +2581,1053 @@ def _output_path_for_index(base_path, index):
     return base_path.with_name(f"{base_path.stem}_{index}{suffix}")
 
 
-def _save_image_bytes(image_bytes, output_path, resize_dims=None, output_format=None):
+def _normalized_image_format(value):
+    normalized = str(value or "png").strip().lower().lstrip(".")
+    return "jpeg" if normalized in {"jpg", "jpeg"} else normalized
+
+
+def _artifact_output_format(spec):
+    return _normalized_image_format((spec.get("output") or {}).get("format") or "png")
+
+
+def _artifact_output_suffix(spec):
+    output_format = _artifact_output_format(spec)
+    return ".jpg" if output_format == "jpeg" else f".{output_format}"
+
+
+def _save_image_bytes(
+    image_bytes,
+    output_path,
+    resize_dims=None,
+    output_format=None,
+    output_compression=None,
+):
     from PIL import Image
     import io
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    if resize_dims:
-        image = Image.open(io.BytesIO(image_bytes))
-        image = image.resize(resize_dims, Image.LANCZOS)
-        save_format = (output_format or output_path.suffix.lstrip(".") or "png").upper()
-        if save_format == "JPG":
-            save_format = "JPEG"
-        image.save(str(output_path), save_format)
+    image = Image.open(io.BytesIO(image_bytes))
+    source_format = _normalized_image_format(image.format)
+    image.load()
+    target_format = _normalized_image_format(
+        output_format or output_path.suffix.lstrip(".") or "png"
+    )
+    temporary = output_path.with_name(output_path.name + f".{uuid4().hex}.tmp")
+    if not resize_dims and source_format == target_format:
+        try:
+            temporary.write_bytes(image_bytes)
+            temporary.replace(output_path)
+        finally:
+            if temporary.exists():
+                temporary.unlink()
         return image
 
-    output_path.write_bytes(image_bytes)
-    image = Image.open(io.BytesIO(image_bytes))
-    image.load()
+    if resize_dims:
+        image = image.resize(resize_dims, Image.LANCZOS)
+    save_format = target_format.upper()
+    if save_format == "JPEG" and image.mode not in {"RGB", "L", "CMYK"}:
+        image = image.convert("RGB")
+    save_options = {}
+    if save_format in {"JPEG", "WEBP"}:
+        quality = 95 if output_compression is None else int(output_compression)
+        save_options["quality"] = max(0, min(100, quality))
+        if save_format == "JPEG":
+            save_options["subsampling"] = 0
+        else:
+            save_options["method"] = 6
+    for metadata_key in ("icc_profile", "exif"):
+        if image.info.get(metadata_key):
+            save_options[metadata_key] = image.info[metadata_key]
+    try:
+        image.save(str(temporary), save_format, **save_options)
+        temporary.replace(output_path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
     return image
 
 
-def _save_image_sequence(image_items, base_output_path, resize_dims=None, output_format=None):
-    saved = []
-    for index, image_bytes in enumerate(image_items, 1):
-        output_path = _output_path_for_index(base_output_path, index)
-        image = _save_image_bytes(
-            image_bytes,
-            output_path,
-            resize_dims=resize_dims,
-            output_format=output_format,
+def _save_image_sequence_with_delivery(
+    image_items,
+    base_output_path,
+    *,
+    resize_dims=None,
+    output_format=None,
+    output_compression=None,
+    delivery=None,
+    defer_publish=False,
+):
+    """Prepare candidate files, optionally deferring publication until after evaluation."""
+    final_base = Path(base_output_path)
+    transparency_mode = (delivery or {}).get("transparency_mode")
+    alpha_resize = bool(
+        resize_dims and transparency_mode in {"native", "derived-solid-key"}
+    )
+    staged = defer_publish or bool((delivery or {}).get("postprocess")) or alpha_resize
+    if staged:
+        suffix = final_base.suffix or ".png"
+        save_base = final_base.with_name(
+            f".{final_base.stem}.{uuid4().hex}.stage{suffix}"
         )
-        saved.append({"path": output_path, "image": image})
-    return saved
-
-
-def cmd_edit(args):
-    """Edit an existing image based on a text prompt, with automatic model fallback."""
-    import io
-
+    else:
+        save_base = final_base
+    saved = []
     try:
-        native_image_size, resize_dims, option_warnings = _resolve_image_request_options(args)
-    except ValueError as e:
-        print(json.dumps({"status": "error", "error": str(e)}, ensure_ascii=False))
-        sys.exit(1)
+        save_kwargs = {
+            "resize_dims": None if alpha_resize else resize_dims,
+            "output_format": output_format,
+        }
+        if output_compression is not None:
+            save_kwargs["output_compression"] = output_compression
+        # Keep partial staging results visible to cleanup if a later item is corrupt.
+        for index, image_bytes in enumerate(image_items, 1):
+            path = _output_path_for_index(save_base, index)
+            image = _save_image_bytes(image_bytes, path, **save_kwargs)
+            saved.append({"path": path, "image": image})
+        operations = _apply_delivery_to_saved_images(saved, delivery)
+        if alpha_resize:
+            from PIL import Image
 
-    config_data = _apply_command_provider_override(load_config(getattr(args, "config", None)), getattr(args, "provider", None))
-    runtime_support = _runtime_support_status(config_data)
-    if getattr(args, "dry_run", False):
-        requested_model_input = _resolve_default_model(config_data, args.model)
-        requested_model = _canonicalize_model(requested_model_input)
-        prompt_archive = None
-        if _prompt_archive_requested(args):
-            prompt_archive = str(_resolve_prompt_archive_path(args.prompt, command="edit", prompt_output=getattr(args, "prompt_output", None)))
-        print(json.dumps({
-            "status": "ok",
-            "dry_run": True,
-            "command": "edit",
-            "provider": runtime_support["provider"],
-            "transport": runtime_support["transport"],
-            "capabilities": runtime_support["capabilities"],
-            "requested_model": requested_model_input,
-            "resolved_model": requested_model,
-            "prompt": args.prompt,
-            "input": args.input,
-            "ref": args.ref or [],
-            "mask": getattr(args, "mask", None),
-            "prompt_archive": prompt_archive,
-            "native_image_size": native_image_size,
-            "post_resize": f"{resize_dims[0]}x{resize_dims[1]}" if resize_dims else None,
-            "provider_options": {
-                "n": getattr(args, "n", None),
-                "openai_size": getattr(args, "openai_size", None),
-                "quality": getattr(args, "quality", None),
-                "background": getattr(args, "background", None),
-                "output_format": getattr(args, "output_format", None),
-                "output_compression": getattr(args, "output_compression", None),
-                "moderation": getattr(args, "moderation", None),
-                "input_fidelity": getattr(args, "input_fidelity", None),
-                "response_format": getattr(args, "response_format", None),
-                "timeout": getattr(args, "timeout", None),
-                "user": getattr(args, "user", None),
-            },
-            "warnings": option_warnings,
-        }, ensure_ascii=False))
+            for item in saved:
+                path = Path(item["path"])
+                with Image.open(path) as source:
+                    source.load()
+                    resized = (
+                        source.convert("RGBA")
+                        .convert("RGBa")
+                        .resize(resize_dims, Image.LANCZOS)
+                        .convert("RGBA")
+                    )
+                temporary = path.with_name(path.name + f".{uuid4().hex}.tmp")
+                try:
+                    resized.save(temporary, "PNG")
+                    temporary.replace(path)
+                finally:
+                    if temporary.exists():
+                        temporary.unlink()
+                item["image"] = resized
+                operations.append({
+                    "operation": "premultiplied-alpha-resize",
+                    "file": str(path),
+                    "dimensions": {"width": resize_dims[0], "height": resize_dims[1]},
+                })
+        if staged:
+            for index, item in enumerate(saved, 1):
+                item["_final_path"] = _output_path_for_index(final_base, index)
+            if not defer_publish:
+                _publish_saved_images(saved, operations)
+        return saved, operations
+    except Exception:
+        if staged:
+            for index in range(1, len(saved) + 1):
+                _output_path_for_index(save_base, index).unlink(missing_ok=True)
+        raise
+
+
+def _publish_saved_images(saved_images, operations=None):
+    """Publish a deferred batch with rollback if any file replacement fails."""
+    entries = []
+    for item in saved_images:
+        staged_path = Path(item["path"])
+        final_path = Path(item.get("_final_path", staged_path))
+        entries.append((item, staged_path, final_path))
+        if staged_path != final_path and not staged_path.exists():
+            raise FileNotFoundError(f"Deferred image candidate is missing: {staged_path}")
+
+    backups = {}
+    published = []
+    try:
+        for _, staged_path, final_path in entries:
+            if staged_path == final_path:
+                continue
+            final_path.parent.mkdir(parents=True, exist_ok=True)
+            if final_path.exists():
+                backup_path = final_path.with_name(
+                    f".{final_path.name}.{uuid4().hex}.bananahub-backup"
+                )
+                final_path.replace(backup_path)
+                backups[final_path] = backup_path
+
+        for _, staged_path, final_path in entries:
+            if staged_path == final_path:
+                continue
+            staged_path.replace(final_path)
+            published.append(final_path)
+    except Exception:
+        for final_path in reversed(published):
+            if final_path.exists():
+                final_path.unlink()
+        for final_path, backup_path in backups.items():
+            if backup_path.exists():
+                backup_path.replace(final_path)
+        raise
+
+    path_mapping = {}
+    for item, staged_path, final_path in entries:
+        item.pop("_final_path", None)
+        if staged_path != final_path:
+            path_mapping[str(staged_path)] = str(final_path)
+            item["path"] = final_path
+    for backup_path in backups.values():
+        if backup_path.exists():
+            backup_path.unlink()
+    for operation in operations or []:
+        source = operation.get("file")
+        if source in path_mapping:
+            operation["file"] = path_mapping[source]
+    return path_mapping
+
+
+def _discard_saved_candidates(saved_images):
+    """Remove only unpublished staging files, never an existing final artifact."""
+    for item in saved_images or []:
+        if "_final_path" not in item:
+            continue
+        path = Path(item["path"])
+        if path.exists():
+            path.unlink()
+
+
+def _remap_serialized_paths(value, path_mapping):
+    """Replace staging paths in evaluation data after candidates are published."""
+    if isinstance(value, dict):
+        return {
+            key: _remap_serialized_paths(item, path_mapping)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_remap_serialized_paths(item, path_mapping) for item in value]
+    if isinstance(value, str):
+        return path_mapping.get(value, value)
+    return value
+
+
+def _hydrate_command_args(args, command):
+    """Load an optional GenerationSpec and fill only unset CLI arguments."""
+    # Final artifact format and provider-native format are separate concerns.
+    # Only an explicit CLI value or output.provider_format is sent upstream.
+    explicit_provider_format = getattr(args, "output_format", None)
+    explicit_provider_compression = getattr(args, "output_compression", None)
+    raw_spec = None
+    spec_path = getattr(args, "spec", None)
+    if spec_path:
+        raw_spec = generation_spec.load_spec(spec_path)
+        generation_spec.hydrate_args(args, raw_spec, command)
+        if explicit_provider_format in (None, ""):
+            explicit_provider_format = (raw_spec.get("output") or {}).get("provider_format")
+        if explicit_provider_compression is None:
+            explicit_provider_compression = (raw_spec.get("output") or {}).get(
+                "provider_compression"
+            )
+    _normalize_output_format_from_path(args)
+    if explicit_provider_format in (None, "") and explicit_provider_compression is not None:
+        explicit_provider_format = getattr(args, "output_format", None)
+    if str(explicit_provider_format or "").lower() == "jpg":
+        explicit_provider_format = "jpeg"
+    args._provider_output_format = explicit_provider_format
+    args._provider_output_compression = explicit_provider_compression
+    if not str(getattr(args, "prompt", None) or "").strip():
+        raise generation_spec.GenerationSpecError(
+            "prompt is required either positionally or through --spec"
+        )
+    if command == "edit" and not getattr(args, "input", None):
+        raise generation_spec.GenerationSpecError(
+            "edit requires --input or a baseline reference in --spec"
+        )
+    return raw_spec
+
+
+def _normalize_output_format_from_path(args):
+    output = getattr(args, "output", None)
+    requested_format = str(getattr(args, "output_format", None) or "").strip().lower()
+    if requested_format == "jpg":
+        requested_format = "jpeg"
+        args.output_format = "jpeg"
+    if requested_format and requested_format not in {"png", "jpeg", "webp"}:
+        raise ValueError(f"Unsupported output format: {requested_format}")
+    if not output:
         return
 
-    if not runtime_support["capabilities"].get("edit", False):
-        print(json.dumps({
-            "status": "error",
-            "error": (
-                f"provider '{runtime_support['provider']}' does not support image edit in this runtime yet. "
-                "Use google-ai-studio, gemini-compatible, vertex-ai, openai, or an OpenAI-compatible Images API gateway for edit."
-            ),
-        }, ensure_ascii=False))
-        sys.exit(1)
+    path = Path(output)
+    extension = path.suffix.lower()
+    extension_format = {".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg", ".webp": "webp"}.get(extension)
+    if not requested_format:
+        if extension_format:
+            args.output_format = extension_format
+            return
+        if extension:
+            raise ValueError(
+                f"Cannot infer image format from output extension `{extension}`; use png, jpg, jpeg, or webp."
+            )
+        args.output_format = "png"
+        args.output = str(path.with_suffix(".png"))
+        return
+    if requested_format and not extension:
+        suffix = ".jpg" if requested_format == "jpeg" else f".{requested_format}"
+        args.output = str(path.with_suffix(suffix))
+        return
+    if requested_format and extension_format != requested_format:
+        raise ValueError(
+            f"Output path extension `{extension or '<none>'}` does not match --output-format {requested_format}."
+        )
 
-    # Validate input image before importing heavy dependencies
-    input_path = Path(args.input)
-    if not input_path.exists():
-        print(json.dumps({
-            "status": "error",
-            "error": f"Input image not found: {input_path}",
-        }, ensure_ascii=False))
-        sys.exit(1)
 
-    mask_path = None
-    if getattr(args, "mask", None):
-        mask_path = Path(args.mask)
-        if not mask_path.exists():
-            print(json.dumps({
-                "status": "error",
-                "error": f"Mask image not found: {mask_path}",
-            }, ensure_ascii=False))
-            sys.exit(1)
+def _command_request_options(args, native_image_size=None, aspect_ratio=None):
+    """Collect provider-relevant options for registry validation and compilation."""
+    return {
+        "image_size": native_image_size,
+        "openai_size": getattr(args, "openai_size", None),
+        "aspect_ratio": aspect_ratio,
+        "quality": getattr(args, "quality", None),
+        "background": getattr(args, "background", None),
+        "output_format": getattr(args, "_provider_output_format", None),
+        "output_compression": getattr(args, "_provider_output_compression", None),
+        "moderation": getattr(args, "moderation", None),
+        "input_fidelity": getattr(args, "input_fidelity", None),
+        "response_format": getattr(args, "response_format", None),
+        "timeout": getattr(args, "timeout", None),
+        "user": getattr(args, "user", None),
+        "n": getattr(args, "n", None),
+    }
 
-    # Validate reference images
-    ref_paths = []
-    for ref in (args.ref or []):
-        rp = Path(ref)
-        if not rp.exists():
-            print(json.dumps({
-                "status": "error",
-                "error": f"Reference image not found: {rp}",
-            }, ensure_ascii=False))
-            sys.exit(1)
-        ref_paths.append(rp)
 
-    max_refs = 13
-    if runtime_support["provider"] == PROVIDER_OPENAI:
-        max_refs = 9
-    if len(ref_paths) > max_refs:
-        print(json.dumps({
-            "status": "error",
-            "error": f"Too many reference images: {len(ref_paths)}. Maximum is {max_refs} reference images for provider {runtime_support['provider']}.",
-        }, ensure_ascii=False))
-        sys.exit(1)
-
-    if runtime_support["transport"] != TRANSPORT_OPENAI_REST and getattr(args, "n", None):
-        print(json.dumps({
-            "status": "error",
-            "error": "--n is only supported for OpenAI REST image providers in this runtime.",
-        }, ensure_ascii=False))
-        sys.exit(1)
-
-    if runtime_support["transport"] != TRANSPORT_OPENAI_REST and any(
-        getattr(args, name, None)
-        for name in ("openai_size", "quality", "background", "output_format", "output_compression", "moderation", "input_fidelity", "response_format", "timeout", "user")
-    ):
-        print(json.dumps({
-            "status": "error",
-            "error": "OpenAI-native edit options require an OpenAI REST image provider.",
-        }, ensure_ascii=False))
-        sys.exit(1)
-
-    if runtime_support["transport"] != TRANSPORT_OPENAI_REST and mask_path:
-        print(json.dumps({
-            "status": "error",
-            "error": "--mask is only supported by OpenAI REST image providers in this runtime.",
-        }, ensure_ascii=False))
-        sys.exit(1)
-
-    if 1 + len(ref_paths) > 14 and runtime_support["provider"] != PROVIDER_OPENAI:
-        print(json.dumps({
-            "status": "error",
-            "error": f"Too many input images: {1 + len(ref_paths)}. Total images (input + refs) must be 14 or fewer.",
-        }, ensure_ascii=False))
-        sys.exit(1)
-
-    requested_model_input = _resolve_default_model(config_data, args.model)
-    requested_model = _canonicalize_model(requested_model_input)
-    prompt = args.prompt
-    no_fallback = getattr(args, "no_fallback", False)
-    retries = getattr(args, "retries", 1)
-    user_output = args.output
-    saved_prompt_path = _archive_prompt_for_command(
+def _compile_execution(spec, args, runtime_support, model, command, native_image_size, input_count=0, has_mask=False):
+    options = _command_request_options(
         args,
-        prompt,
-        "edit",
-        metadata={
-            "provider": runtime_support["provider"],
-            "requested_model": requested_model_input,
-            "input": str(input_path),
-            "ref": [str(rp) for rp in ref_paths],
-            "mask": str(mask_path) if mask_path else None,
-            "n": getattr(args, "n", None),
-        },
+        native_image_size=native_image_size,
+        aspect_ratio=(spec.get("output") or {}).get("aspect_ratio") if command == "generate" else None,
+    )
+    if runtime_support["transport"] != TRANSPORT_OPENAI_REST:
+        options["output_format"] = None
+        options["output_compression"] = None
+    return execution_contract.compile_request(
+        spec,
+        provider=runtime_support["provider"],
+        model=model,
+        command=command,
+        options=options,
+        input_count=input_count,
+        has_mask=has_mask,
+        allow_unknown_capabilities=getattr(args, "allow_unknown_capabilities", False),
     )
 
-    if no_fallback:
-        models_to_try = [requested_model]
-    else:
-        models_to_try = _dedupe_preserve_order([requested_model] + _get_fallback_models(requested_model, runtime_support["provider"]))
 
-    if runtime_support["transport"] == TRANSPORT_OPENAI_REST:
-        tried = []
-        last_error = None
-        for model in models_to_try:
-            for attempt in range(1 + retries):
-                try:
-                    image_items, extra_warnings, gen_error = _openai_try_edit(
-                        config_data,
-                        model,
-                        prompt,
-                        input_path,
-                        ref_paths=ref_paths,
-                        mask_path=mask_path,
-                        size=getattr(args, "openai_size", None),
-                        quality=getattr(args, "quality", None),
-                        background=getattr(args, "background", None),
-                        output_format=getattr(args, "output_format", None),
-                        output_compression=getattr(args, "output_compression", None),
-                        n=getattr(args, "n", None),
-                        moderation=getattr(args, "moderation", None),
-                        input_fidelity=getattr(args, "input_fidelity", None),
-                        response_format=getattr(args, "response_format", None),
-                        timeout=getattr(args, "timeout", None),
-                        user=getattr(args, "user", None),
-                    )
-                    if gen_error:
-                        print(json.dumps({
-                            "status": "error",
-                            "error": gen_error,
-                            "prompt": prompt,
-                            "prompt_file": str(saved_prompt_path) if saved_prompt_path else None,
-                            "requested_model": requested_model_input,
-                            "actual_model": model,
-                        }, ensure_ascii=False))
-                        sys.exit(1)
+def _compile_initial_execution(
+    spec,
+    args,
+    runtime_support,
+    requested_model,
+    command,
+    native_image_size,
+    input_count=0,
+    has_mask=False,
+):
+    """Compile the requested route, using fallback only for an implicit incompatible default."""
+    compiled = _compile_execution(
+        spec,
+        args,
+        runtime_support,
+        requested_model,
+        command,
+        native_image_size,
+        input_count=input_count,
+        has_mask=has_mask,
+    )
+    if not compiled.get("errors"):
+        return requested_model, compiled, None
+    if getattr(args, "model", None) or getattr(args, "no_fallback", True):
+        return requested_model, compiled, None
 
-                    output_path = Path(user_output) if user_output else _default_output_path("bananahub_edit", model)
-                    provider_format = _provider_output_format(args)
-                    if getattr(args, "output_format", None) and not user_output:
-                        output_path = output_path.with_suffix(f".{provider_format}")
-                    saved_images = _save_image_sequence(
-                        image_items,
-                        output_path,
-                        resize_dims=resize_dims,
-                        output_format=provider_format,
-                    )
-                    first_image = saved_images[0]["image"]
-                    output_files = [str(item["path"]) for item in saved_images]
-                    result = {
-                        "status": "ok",
-                        "file": output_files[0],
-                        "input": str(input_path),
-                        "requested_model": requested_model_input,
-                        "actual_model": model,
-                        "prompt": prompt,
-                        "prompt_file": str(saved_prompt_path) if saved_prompt_path else None,
-                        "image_size": f"{first_image.width}x{first_image.height}",
-                        "input_images": 1 + len(ref_paths),
-                        "generated_images": len(saved_images),
-                    }
-                    if len(output_files) > 1:
-                        result["files"] = output_files
-                    if requested_model_input != requested_model:
-                        result["resolved_requested_model"] = requested_model
-                    if mask_path:
-                        result["mask"] = str(mask_path)
-                    if ref_paths:
-                        result["ref_images"] = [str(rp) for rp in ref_paths]
-                    if resize_dims:
-                        result["post_resize"] = f"{resize_dims[0]}x{resize_dims[1]}"
-                    combined_warnings = option_warnings + extra_warnings
-                    if combined_warnings:
-                        result["warnings"] = combined_warnings
-                    if model != requested_model:
-                        result["fallback_from"] = requested_model
-                    result["fallback_chain"] = models_to_try
-                    result["models_tried"] = tried + [model]
-                    telemetry_result = _track_template_usage_from_args(args, event="edit_success", command="edit")
-                    if telemetry_result:
-                        result["template_telemetry"] = telemetry_result
-                    print(json.dumps(result, ensure_ascii=False))
-                    return
-                except Exception as e:
-                    last_error = e
-                    if not _is_server_error(e):
-                        tried.append({"model": model, "error": str(e)[:150]})
-                        break
-                    if attempt < retries:
-                        import time
-                        delay = 2 ** (attempt + 1)
-                        tried.append({"model": model, "error": str(e)[:150], "retry": attempt + 1, "delay_s": delay})
-                        time.sleep(delay)
-                    else:
-                        tried.append({"model": model, "error": str(e)[:150]})
-            else:
-                continue
-            break
+    raw_options = _command_request_options(
+        args,
+        native_image_size=native_image_size,
+        aspect_ratio=(spec.get("output") or {}).get("aspect_ratio") if command == "generate" else None,
+    )
+    candidates = model_registry.fallback_candidates(
+        runtime_support["provider"],
+        requested_model,
+        command=command,
+        options=raw_options,
+        input_count=input_count,
+        has_mask=has_mask,
+    )
+    for candidate in candidates:
+        if not _same_image_transport(runtime_support["provider"], requested_model, candidate):
+            continue
+        candidate_compiled = _compile_execution(
+            spec,
+            args,
+            runtime_support,
+            candidate,
+            command,
+            native_image_size,
+            input_count=input_count,
+            has_mask=has_mask,
+        )
+        if candidate_compiled.get("errors"):
+            continue
+        candidate_compiled.setdefault("warnings", []).append(
+            f"Implicit default `{requested_model}` could not satisfy the contract; routed to `{candidate}`."
+        )
+        spec.setdefault("route", {})["model"] = candidate
+        return candidate, candidate_compiled, requested_model
+    return requested_model, compiled, None
 
-        error_msg = str(last_error)
-        result = {
-            "status": "error",
-            "error": error_msg,
-            "prompt": prompt,
-            "prompt_file": str(saved_prompt_path) if saved_prompt_path else None,
-            "requested_model": requested_model_input,
-            "resolved_requested_model": requested_model,
-            "retries_per_model": retries,
-            "fallback_chain": models_to_try,
-            "models_tried": tried,
-        }
-        hint = _provider_error_hint(config_data, error_msg)
-        if hint:
-            result["hint"] = hint
-        print(json.dumps(result, ensure_ascii=False))
-        sys.exit(1)
 
+def _ensure_delivery_output_path(output_path, delivery, user_supplied=False):
+    path = Path(output_path)
+    if (delivery or {}).get("transparency_mode") not in {"native", "derived-solid-key"}:
+        return path
+    if path.suffix and path.suffix.lower() != ".png":
+        if user_supplied:
+            raise ValueError("transparent delivery requires an output path ending in .png")
+        path = path.with_suffix(".png")
+    elif not path.suffix:
+        path = path.with_suffix(".png")
+    return path
+
+
+def _path_identity(path):
+    return os.path.normcase(str(Path(path).expanduser().resolve(strict=False)))
+
+
+def _manifest_enabled(args):
+    return not getattr(args, "no_manifest", False) and any(
+        getattr(args, key, None) for key in ("manifest", "save_manifest", "spec")
+    )
+
+
+def _command_write_target_conflicts(args, command, prompt, protected_paths=()):
+    approved = getattr(args, "approved_baseline", None)
+    if isinstance(approved, dict):
+        approved = approved.get("path")
+    protected = {_path_identity(path) for path in [*protected_paths, getattr(args, "spec", None), approved] if path}
+    targets = []
+    if getattr(args, "output", None):
+        count = getattr(args, "n", None) or 1
+        for index in range(1, max(1, int(count)) + 1):
+            targets.append((
+                "--output" if index == 1 else f"--output[{index}]",
+                _output_path_for_index(Path(args.output), index),
+            ))
+    if getattr(args, "manifest", None):
+        targets.append(("--manifest", Path(args.manifest)))
+    elif getattr(args, "output", None) and _manifest_enabled(args):
+        targets.append(("--manifest", run_manifest.default_manifest_path(args.output)))
+    if _prompt_archive_requested(args):
+        targets.append((
+            "--prompt-output",
+            _resolve_prompt_archive_path(
+                prompt,
+                command=command,
+                prompt_output=getattr(args, "prompt_output", None),
+            ),
+        ))
+    errors = [
+        f"{label} would overwrite an edit input: {target}"
+        for label, target in targets
+        if _path_identity(target) in protected
+    ]
+    seen = {}
+    for label, target in targets:
+        if target.is_dir() or any(parent.exists() and not parent.is_dir() for parent in target.parents):
+            errors.append(f"{label} requires a file path with a usable parent directory: {target}")
+        identity = _path_identity(target)
+        if identity in seen:
+            errors.append(
+                f"{label} and {seen[identity]} resolve to the same write target: {target}"
+            )
+        else:
+            seen[identity] = label
+    return errors
+
+
+def _apply_delivery_to_saved_images(saved_images, delivery):
+    """Apply deterministic delivery transforms and refresh decoded image metadata."""
+    if not (delivery or {}).get("postprocess"):
+        return []
     from PIL import Image
 
-    # Load all images: main input + references
-    input_images = []
+    operations = []
+    for saved in saved_images:
+        diagnostic = execution_contract.apply_delivery_postprocess(saved["path"], delivery)
+        if diagnostic:
+            diagnostic["file"] = str(saved["path"])
+            operations.append(diagnostic)
+        with Image.open(saved["path"]) as image:
+            image.load()
+            saved["image"] = image.copy()
+    return operations
+
+
+def _evaluate_saved_images(saved_images, spec, delivery, baseline_path=None):
+    """Run deterministic hard gates after all delivery transforms complete."""
+    if not saved_images or any(not Path(item["path"]).is_file() for item in saved_images):
+        return {"status": "fail", "outputs": [], "batch_gates": [{
+            "id": "output_persisted", "status": "fail", "machine_verifiable": True,
+            "source": "local_evaluator", "message": "An expected output file is missing.",
+        }]}
     try:
-        input_images.append(Image.open(str(input_path)))
-    except Exception as e:
-        print(json.dumps({
-            "status": "error",
-            "error": f"Cannot read input image: {e}",
-        }, ensure_ascii=False))
-        sys.exit(1)
+        import image_eval
+    except ImportError:  # pragma: no cover
+        from scripts import image_eval
 
-    for rp in ref_paths:
-        try:
-            input_images.append(Image.open(str(rp)))
-        except Exception as e:
-            print(json.dumps({
-                "status": "error",
-                "error": f"Cannot read reference image {rp}: {e}",
-        }, ensure_ascii=False))
-        sys.exit(1)
-
-    client = get_client(config_data)
-
-    tried = []
-    last_error = None
-
-    for model in models_to_try:
-        for attempt in range(1 + retries):
-            try:
-                image_part, text_parts, gen_error = _try_edit(
-                    client,
-                    model,
-                    prompt,
-                    input_images,
-                    image_size=native_image_size,
-                )
-
-                if gen_error:
-                    print(json.dumps({
-                        "status": "error",
-                        "error": gen_error,
-                        "prompt": prompt,
-                        "prompt_file": str(saved_prompt_path) if saved_prompt_path else None,
-                        "requested_model": requested_model_input,
-                        "actual_model": model,
-                    }, ensure_ascii=False))
-                    sys.exit(1)
-
-                # Success — resolve output path now that we know the actual model
-                if user_output:
-                    output_path = Path(user_output)
-                else:
-                    output_dir = Path.cwd()
-                    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                    model_short = model.replace("gemini-", "").replace("-preview", "").replace("-image-generation", "")
-                    output_path = output_dir / f"bananahub_edit_{model_short}_{timestamp}.png"
-
-                output_path.parent.mkdir(parents=True, exist_ok=True)
-
-                # Save image
-                image = Image.open(io.BytesIO(image_part.inline_data.data))
-
-                if resize_dims:
-                    image = image.resize(resize_dims, Image.LANCZOS)
-
-                image.save(str(output_path), "PNG")
-
-                result = {
-                    "status": "ok",
-                    "file": str(output_path),
-                    "input": str(input_path),
-                    "requested_model": requested_model_input,
-                    "actual_model": model,
-                    "prompt": prompt,
-                    "prompt_file": str(saved_prompt_path) if saved_prompt_path else None,
-                    "image_size": f"{image.width}x{image.height}",
-                    "total_images": len(input_images),
-                }
-                if requested_model_input != requested_model:
-                    result["resolved_requested_model"] = requested_model
-                if native_image_size:
-                    result["native_image_size"] = native_image_size
-                if resize_dims:
-                    result["post_resize"] = f"{resize_dims[0]}x{resize_dims[1]}"
-                if option_warnings:
-                    result["warnings"] = option_warnings
-                if ref_paths:
-                    result["ref_images"] = [str(rp) for rp in ref_paths]
-                if model != requested_model:
-                    result["fallback_from"] = requested_model
-                result["fallback_chain"] = models_to_try
-                result["models_tried"] = tried + [model]
-                if text_parts:
-                    result["model_text"] = " ".join(text_parts)
-                telemetry_result = _track_template_usage_from_args(args, event="edit_success", command="edit")
-                if telemetry_result:
-                    result["template_telemetry"] = telemetry_result
-                print(json.dumps(result, ensure_ascii=False))
-                return
-
-            except Exception as e:
-                last_error = e
-                if not _is_server_error(e):
-                    tried.append({"model": model, "error": str(e)[:150]})
-                    break
-                if attempt < retries:
-                    import time
-                    delay = 2 ** (attempt + 1)
-                    tried.append({"model": model, "error": str(e)[:150], "retry": attempt + 1, "delay_s": delay})
-                    time.sleep(delay)
-                else:
-                    tried.append({"model": model, "error": str(e)[:150]})
-        else:
-            continue
-        break
-
-    # All models failed
-    error_msg = str(last_error)
-    hint = ""
-    if "SAFETY" in error_msg.upper() or "BLOCKED" in error_msg.upper():
-        hint = "Content was blocked by safety filters. Try rephrasing the prompt."
-    elif "QUOTA" in error_msg.upper() or "429" in error_msg:
-        hint = "API quota exceeded. Wait a moment and try again."
+    evaluation_spec = json.loads(json.dumps(spec, ensure_ascii=False))
+    output = evaluation_spec.setdefault("output", {})
+    mode = (delivery or {}).get("transparency_mode")
+    if mode in {"native", "derived-solid-key"}:
+        output["background"] = "transparent"
+        output["format"] = "png"
+        output["transparency_mode"] = mode
+        postprocess = (delivery or {}).get("postprocess") or {}
+        if postprocess.get("matte_color"):
+            output["matte_color"] = postprocess["matte_color"]
+        if postprocess.get("tolerance") is not None:
+            output["matte_tolerance"] = postprocess["tolerance"]
+    evaluations = [
+        image_eval.evaluate_image(item["path"], evaluation_spec, baseline_path=baseline_path)
+        for item in saved_images
+    ]
+    statuses = [item["status"] for item in evaluations]
+    expected_count = int((evaluation_spec.get("output") or {}).get("count", 1))
+    count_matches = len(saved_images) == expected_count
+    batch_gates = [{
+        "id": "output_count_matches",
+        "status": "pass" if count_matches else "fail",
+        "source": "local_evaluator",
+        "machine_verifiable": True,
+        "message": (
+            "Generated output count matches the request."
+            if count_matches
+            else "Generated output count does not match the request."
+        ),
+        "details": {"expected": expected_count, "actual": len(saved_images)},
+    }]
+    if not count_matches or "fail" in statuses:
+        status = "fail"
+    elif "review_required" in statuses:
+        status = "review_required"
     else:
-        hint = _provider_error_hint(config_data, error_msg)
+        status = "pass"
+    return {"status": status, "batch_gates": batch_gates, "outputs": evaluations}
 
-    result = {
-        "status": "error",
-        "error": error_msg,
-        "prompt": prompt,
-        "prompt_file": str(saved_prompt_path) if saved_prompt_path else None,
-        "requested_model": requested_model_input,
-        "resolved_requested_model": requested_model,
-        "retries_per_model": retries,
-        "fallback_chain": models_to_try,
-        "models_tried": tried,
+
+def _hold_for_review(saved_images, evaluation):
+    """Keep reviewable candidates separate from all requested output paths."""
+    token = uuid4().hex[:12]
+    for item in saved_images:
+        target = Path(item["_final_path"])
+        item["_final_path"] = target.with_name(f"{target.stem}.review-{token}{target.suffix}")
+    mapping = _publish_saved_images(saved_images)
+    return _remap_serialized_paths(evaluation, mapping)
+
+
+def _apply_acceptance_status(args, result, evaluation):
+    result["acceptance"] = evaluation
+    if evaluation["status"] == "fail":
+        result["status"] = "rejected"
+        return 2
+    if evaluation["status"] == "review_required" and getattr(args, "strict_acceptance", False):
+        result["status"] = "review_required"
+        return 2
+    return None
+
+
+def _json_safe(value):
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+def _redact_sensitive_manifest_fields(value, key=None):
+    sensitive_keys = {
+        "path",
+        "file",
+        "baseline_path",
+        "expected_text",
+        "allowed_delta",
+        "error",
+        "message",
     }
-    if native_image_size:
-        result["native_image_size"] = native_image_size
-    if resize_dims:
-        result["post_resize"] = f"{resize_dims[0]}x{resize_dims[1]}"
-    if option_warnings:
-        result["warnings"] = option_warnings
-    if hint:
-        result["hint"] = hint
-    print(json.dumps(result, ensure_ascii=False))
-    sys.exit(1)
+    if key in sensitive_keys and value not in (None, "", [], {}):
+        return "[redacted]"
+    if isinstance(value, dict):
+        return {
+            str(child_key): _redact_sensitive_manifest_fields(child_value, str(child_key))
+            for child_key, child_value in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_sensitive_manifest_fields(item, key) for item in value]
+    return value
 
 
-def _try_generate(client, model, prompt, aspect_ratio, image_size=None):
+def _try_write_manifest(args, **details):
+    # The images are already delivered. Report an archive failure separately.
+    try:
+        return _write_success_manifest(args, **details), None
+    except (OSError, ValueError, TypeError) as exc:
+        reason = "[redacted]" if details["spec"].get("privacy_class") in {"confidential", "biometric"} else str(exc)
+        return None, f"Image saved, but the run manifest could not be written ({reason})."
+
+
+def _write_success_manifest(
+    args,
+    *,
+    spec,
+    config,
+    runtime_support,
+    requested_model,
+    actual_model,
+    compiled,
+    saved_images,
+    started_at,
+    started_monotonic,
+    attempts,
+    response_metadata=None,
+    postprocess=None,
+    evaluation=None,
+    warnings=None,
+):
+    if not _manifest_enabled(args):
+        return None
+    privacy = spec.get("privacy_class")
+    redact = privacy in {"confidential", "biometric"}
+    input_assets = []
+    for reference in spec.get("references") or []:
+        path = Path(reference.get("path", "")) if isinstance(reference, dict) else None
+        if path and path.exists():
+            input_assets.append(
+                run_manifest.asset_record(
+                    path,
+                    role=reference.get("role"),
+                    redact_path=redact,
+                )
+            )
+    output_assets = [
+        run_manifest.asset_record(
+            item["path"],
+            role="output",
+            width=item["image"].width,
+            height=item["image"].height,
+            redact_path=redact,
+        )
+        for item in saved_images
+    ]
+    request_options = _json_safe(compiled.get("provider_options", {}))
+    if redact:
+        request_options.pop("user", None)
+    manifest_postprocess = _json_safe(postprocess or [])
+    manifest_evaluation = _json_safe(evaluation or {})
+    manifest_attempts = _json_safe(attempts)
+    manifest_warnings = _json_safe(warnings or [])
+    if redact:
+        manifest_postprocess = _redact_sensitive_manifest_fields(manifest_postprocess)
+        manifest_evaluation = _redact_sensitive_manifest_fields(manifest_evaluation)
+        manifest_attempts = _redact_sensitive_manifest_fields(manifest_attempts)
+        manifest_warnings = ["[redacted]" for _ in manifest_warnings]
+    manifest = run_manifest.build_manifest(
+        spec=spec,
+        status=(
+            "rejected"
+            if (evaluation or {}).get("status") == "fail"
+            else "review_required"
+            if (evaluation or {}).get("status") == "review_required"
+            else "ok"
+        ),
+        route={
+            "provider": runtime_support["provider"],
+            "transport": runtime_support["transport"],
+            "endpoint_host": (
+                "[redacted]" if redact else _route_endpoint_host(config, runtime_support)
+            ),
+            "requested_model": requested_model,
+            "actual_model": actual_model,
+        },
+        request={
+            "prompt": "[redacted]" if redact else compiled.get("prompt"),
+            "options": request_options,
+        },
+        delivery=_json_safe(compiled.get("delivery", {})),
+        input_assets=input_assets,
+        output_assets=output_assets,
+        started_at=started_at,
+        duration_ms=(time.monotonic() - started_monotonic) * 1000,
+        retry={
+            "attempts": manifest_attempts,
+            "network_retries_per_model": max(
+                0, int(getattr(args, "retries", 0))
+            ),
+            "quality_retries_per_model": max(
+                0, int(getattr(args, "quality_retries", 0))
+            ),
+        },
+        response_metadata=_json_safe(response_metadata or {}),
+        postprocess=manifest_postprocess,
+        evaluation=manifest_evaluation,
+        warnings=manifest_warnings,
+    )
+    return run_manifest.write_manifest(
+        manifest,
+        output_path=saved_images[0]["path"],
+        manifest_path=getattr(args, "manifest", None),
+    )
+
+
+def _retry_delay(exception, attempt):
+    retry_after = getattr(exception, "retry_after", None)
+    try:
+        if retry_after is not None:
+            return max(0.0, min(float(retry_after), 120.0))
+    except (TypeError, ValueError):
+        pass
+    base = min(2 ** (attempt + 1), 30)
+    return round(base + random.uniform(0, base * 0.25), 3)
+
+
+def _structured_exception(exception):
+    if hasattr(exception, "as_dict"):
+        try:
+            return exception.as_dict()
+        except Exception:
+            pass
+    return {"message": str(exception)}
+
+
+def _display_prompt(spec, prompt):
+    if spec.get("privacy_class") in {"confidential", "biometric"}:
+        return "[redacted]"
+    return prompt
+
+
+def _display_path_value(spec, value):
+    if value is None:
+        return None
+    if spec.get("privacy_class") in {"confidential", "biometric"}:
+        if isinstance(value, list):
+            return ["[redacted]" for _ in value]
+        return "[redacted]"
+    return value
+
+
+def _dry_run_provider_options(spec, options):
+    rendered = _json_safe(options)
+    if spec.get("privacy_class") in {"confidential", "biometric"}:
+        rendered.pop("user", None)
+    return rendered
+
+
+def _safe_response_metadata(spec, metadata):
+    sanitized = _json_safe(metadata or {})
+    if spec.get("privacy_class") in {"confidential", "biometric"}:
+        sanitized.pop("revised_prompts", None)
+    return sanitized
+
+
+def _route_endpoint_host(config, runtime_support):
+    provider = runtime_support["provider"]
+    if provider == PROVIDER_CHATGPT_COMPATIBLE:
+        base_url = _chatgpt_base_url(config)
+    elif runtime_support["transport"] == TRANSPORT_OPENAI_REST:
+        base_url = _provider_base_url(config)
+    elif provider == PROVIDER_GEMINI_COMPATIBLE:
+        base_url = config.get("GOOGLE_GEMINI_BASE_URL")
+    elif provider == PROVIDER_VERTEX_AI:
+        location = config.get("GOOGLE_CLOUD_LOCATION", DEFAULT_LOCATION)
+        base_url = f"https://{location}-aiplatform.googleapis.com"
+    else:
+        base_url = "https://generativelanguage.googleapis.com"
+    parsed = urlsplit(str(base_url or ""))
+    if not parsed.hostname:
+        return None
+    port = f":{parsed.port}" if parsed.port else ""
+    return f"{parsed.scheme or 'https'}://{parsed.hostname}{port}"
+
+
+def _try_generate(client, model, prompt, aspect_ratio, image_size=None, return_metadata=False):
     """Attempt image generation with a single model."""
     from google.genai import types
 
-    return gemini_provider.try_generate(client, types, model, prompt, aspect_ratio, image_size=image_size)
+    return gemini_provider.try_generate(
+        client,
+        types,
+        model,
+        prompt,
+        aspect_ratio,
+        image_size=image_size,
+        return_metadata=return_metadata,
+    )
 
 def cmd_generate(args):
-    """Generate an image from a text prompt, with automatic model fallback."""
+    _run_image_command(args, "generate")
+
+
+def cmd_edit(args):
+    _run_image_command(args, "edit")
+
+
+def _call_image_provider(runtime, config, client, model, prompt, options, source, refs, mask):
+    """Adapt each transport to bytes, warnings, error, metadata and optional text."""
+    aspect = options.get("aspect_ratio") or "auto"
+    size = options.get("image_size")
+    if runtime["provider"] == PROVIDER_CHATGPT_COMPATIBLE:
+        data, warnings, error = _chatgpt_try_generate(config, model, prompt)
+        return [data], warnings, error, {}, []
+    if runtime["transport"] == TRANSPORT_OPENAI_REST:
+        kwargs = {key: options.get(key) for key in (
+            "quality", "background", "output_format", "output_compression", "n",
+            "moderation", "response_format", "timeout", "user",
+        )}
+        if source:
+            result = _openai_try_edit(config, model, prompt, source, ref_paths=refs, mask_path=mask,
+                                      size=options.get("openai_size"), input_fidelity=options.get("input_fidelity"),
+                                      return_metadata=True, **kwargs)
+        else:
+            result = _openai_try_generate(config, model, prompt, aspect, image_size=size,
+                                          openai_size=options.get("openai_size"), return_metadata=True, **kwargs)
+        return (*_unpack_provider_result(result), [])
+    if runtime["transport"] == "gemini-interactions":
+        return gemini_provider.interaction(config, model, prompt, options, [source, *refs] if source else [], mask)
+    if source:
+        from contextlib import ExitStack
+        from PIL import Image
+        with ExitStack() as stack:
+            images = [stack.enter_context(Image.open(path)) for path in [source, *refs]]
+            result = _try_edit(client, model, prompt, images, image_size=size, return_metadata=True)
+            part, texts, error, metadata = _unpack_gemini_edit_result(result)
+    else:
+        result = _try_generate(client, model, prompt, aspect, image_size=size, return_metadata=True)
+        part, error, metadata = _unpack_gemini_generate_result(result)
+        texts = []
+    return [part.inline_data.data] if part else [], [], error, metadata, texts
+
+
+def _run_image_command(args, command):
+    """Share preflight, retry budgets and publication across transports and tasks."""
+    editing = command == "edit"
     try:
+        raw_spec = _hydrate_command_args(args, command)
         native_image_size, resize_dims, option_warnings = _resolve_image_request_options(args)
-    except ValueError as e:
-        print(json.dumps({"status": "error", "error": str(e)}, ensure_ascii=False))
+    except (ValueError, generation_spec.GenerationSpecError) as e:
+        print(json.dumps({
+            "status": "error",
+            "error": str(e),
+            "error_type": "invalid_request",
+        }, ensure_ascii=False))
+        sys.exit(1)
+    config = _load_command_config(args)
+    runtime_support = _runtime_support_status(config)
+    if runtime_support["provider"] == PROVIDER_CHATGPT_COMPATIBLE:
+        unsupported = [
+            name
+            for name in (
+                "aspect",
+                "image_size",
+                "openai_size",
+                "n",
+                "quality",
+                "moderation",
+                "response_format",
+                "timeout",
+                "user",
+            )
+            if getattr(args, name, None) not in (None, "")
+        ]
+        if unsupported:
+            print(json.dumps({
+                "status": "error",
+                "error": "chatgpt-compatible does not expose these controls: " + ", ".join(unsupported),
+                "error_type": "unsupported_provider_option",
+            }, ensure_ascii=False))
+            sys.exit(1)
+    input_path = Path(args.input) if editing else None
+    ref_paths = [Path(v) for v in (args.ref or [])] if editing else []
+    mask_path = Path(args.mask) if editing and args.mask else None
+    input_count = 1 + len(ref_paths) if editing else 0
+    if editing:
+        from PIL import Image
+        try:
+            if not runtime_support["capabilities"].get("edit"):
+                raise ValueError("The selected provider does not support editing.")
+            if args.ref_role and len(args.ref_role) != len(ref_paths):
+                raise ValueError("Provide exactly one --ref-role per --ref.")
+            for path in [input_path, *ref_paths, mask_path]:
+                if path:
+                    with Image.open(path) as image:
+                        image.verify()
+        except (OSError, ValueError, SyntaxError) as exc:
+            print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False))
+            sys.exit(1)
+    if runtime_support["transport"] != TRANSPORT_OPENAI_REST:
+        unsupported = [name for name in ("openai_size", "quality", "moderation", "input_fidelity",
+                       "response_format", "timeout", "user", "n") if getattr(args, name, None) is not None]
+        if unsupported:
+            print(json.dumps({"status": "error", "error_type": "unsupported_provider_option",
+                              "error": "OpenAI REST options unavailable here: " + ", ".join(unsupported)}))
+            sys.exit(1)
+    requested_model_input = _resolve_default_model(config, getattr(args, "model", None))
+    requested_model = _canonicalize_model(requested_model_input)
+    try:
+        spec = generation_spec.build_spec(
+            args,
+            command,
+            provider=runtime_support["provider"],
+            model=requested_model,
+            raw_spec=raw_spec,
+        )
+    except generation_spec.GenerationSpecError as e:
+        print(json.dumps({
+            "status": "error",
+            "error": str(e),
+            "error_type": "invalid_generation_spec",
+        }, ensure_ascii=False))
         sys.exit(1)
 
-    config = _apply_command_provider_override(load_config(getattr(args, "config", None)), getattr(args, "provider", None))
-    runtime_support = _runtime_support_status(config)
+    requested_model, compiled_request, capability_routed_from = _compile_initial_execution(
+        spec,
+        args,
+        runtime_support,
+        requested_model,
+        command,
+        native_image_size, input_count=input_count, has_mask=bool(mask_path),
+    )
+    if compiled_request.get("errors"):
+        print(json.dumps({
+            "status": "error",
+            "error": compiled_request["errors"][0],
+            "errors": compiled_request["errors"],
+            "warnings": option_warnings + compiled_request.get("warnings", []),
+            "error_type": "capability_validation",
+            "requested_model": requested_model_input,
+        }, ensure_ascii=False))
+        sys.exit(1)
+    runtime_support = {**runtime_support, "transport": model_registry.transport(runtime_support["provider"], requested_model)}
+    if mask_path and runtime_support["transport"] != TRANSPORT_OPENAI_REST:
+        try:
+            if runtime_support["transport"] != "gemini-interactions":
+                raise ValueError("This transport cannot send masks.")
+            gemini_provider.validate_mask(input_path, mask_path)
+        except (ValueError, OSError) as exc:
+            print(json.dumps({"status": "error", "error": str(exc)}))
+            sys.exit(1)
+    if getattr(args, "output", None):
+        try:
+            _ensure_delivery_output_path(
+                args.output, compiled_request["delivery"], user_supplied=True
+            )
+        except ValueError as e:
+            print(json.dumps({
+                "status": "error",
+                "error": str(e),
+                "error_type": "invalid_output",
+            }, ensure_ascii=False))
+            sys.exit(1)
+
+    target_conflicts = _command_write_target_conflicts(
+        args, command, compiled_request["prompt"], [input_path, mask_path, *ref_paths]
+    )
+    if target_conflicts:
+        print(json.dumps({
+            "status": "error",
+            "error": target_conflicts[0],
+            "errors": target_conflicts,
+            "error_type": "unsafe_write_target",
+        }, ensure_ascii=False))
+        sys.exit(1)
+
+    models_to_try = [requested_model]
+    if not getattr(args, "no_fallback", True):
+        models_to_try.extend(_get_fallback_models(
+            requested_model, runtime_support["provider"], command=command,
+            options=compiled_request["provider_options"], input_count=input_count, has_mask=bool(mask_path),
+        ))
+    models_to_try = [m for m in models_to_try if _same_image_transport(runtime_support["provider"], requested_model, m)]
+    retries = max(0, int(getattr(args, "retries", 0)))
+    quality_retries = max(0, int(getattr(args, "quality_retries", 0)))
     if getattr(args, "dry_run", False):
-        requested_model_input = _resolve_default_model(config, args.model)
-        requested_model = _canonicalize_model(requested_model_input)
         prompt_archive = None
         if _prompt_archive_requested(args):
-            prompt_archive = str(_resolve_prompt_archive_path(args.prompt, command="generate", prompt_output=getattr(args, "prompt_output", None)))
+            prompt_archive = str(_resolve_prompt_archive_path(compiled_request["prompt"], command=command,
+                                                              prompt_output=getattr(args, "prompt_output", None)))
         print(json.dumps({
             "status": "ok",
             "dry_run": True,
-            "command": "generate",
+            "command": command,
+            "input": _display_path_value(spec, str(input_path)) if editing else None,
+            "ref": _display_path_value(spec, [str(path) for path in ref_paths]),
+            "mask": _display_path_value(spec, str(mask_path)) if mask_path else None,
+            "ref_role": getattr(args, "ref_role", None) or [],
+            "capabilities": runtime_support.get("capabilities", {}),
+            "max_provider_calls": len(models_to_try) * (1 + retries + quality_retries),
             "provider": runtime_support["provider"],
             "transport": runtime_support["transport"],
             "requested_model": requested_model_input,
             "resolved_model": requested_model,
-            "prompt": args.prompt,
-            "prompt_archive": prompt_archive,
-            "aspect_ratio": args.aspect or "1:1",
+            "capability_routed_from": capability_routed_from,
+            "prompt": _display_prompt(spec, compiled_request["prompt"]),
+            "prompt_archive": _display_path_value(spec, prompt_archive),
+            "aspect_ratio": (spec.get("output") or {}).get("aspect_ratio"),
             "native_image_size": native_image_size,
             "post_resize": f"{resize_dims[0]}x{resize_dims[1]}" if resize_dims else None,
-            "fallback_chain": [requested_model] if getattr(args, "no_fallback", False) else _dedupe_preserve_order([requested_model] + _get_fallback_models(requested_model, runtime_support["provider"])),
-            "provider_options": {
-                "n": getattr(args, "n", None),
-                "openai_size": getattr(args, "openai_size", None),
-                "quality": getattr(args, "quality", None),
-                "background": getattr(args, "background", None),
-                "output_format": getattr(args, "output_format", None),
-                "output_compression": getattr(args, "output_compression", None),
-                "moderation": getattr(args, "moderation", None),
-                "response_format": getattr(args, "response_format", None),
-                "timeout": getattr(args, "timeout", None),
-                "user": getattr(args, "user", None),
-            },
-            "warnings": option_warnings,
+            "fallback_chain": models_to_try,
+            "provider_options": _dry_run_provider_options(spec, compiled_request["provider_options"]),
+            "delivery": compiled_request["delivery"],
+            "generation_spec": run_manifest.redact_spec(spec),
+            "warnings": option_warnings + compiled_request.get("warnings", []),
         }, ensure_ascii=False))
         return
 
     client = None
+    _require_runtime_dependencies(runtime_support)
     if runtime_support["transport"] == TRANSPORT_GENAI:
         client = get_client(config)
 
-    requested_model_input = _resolve_default_model(config, args.model)
-    requested_model = _canonicalize_model(requested_model_input)
-    prompt = args.prompt
-    aspect_ratio = args.aspect or "1:1"
-    no_fallback = getattr(args, "no_fallback", False)
-    retries = getattr(args, "retries", 1)
-
-    if runtime_support["transport"] != TRANSPORT_OPENAI_REST and getattr(args, "n", None):
-        print(json.dumps({
-            "status": "error",
-            "error": "--n is only supported for OpenAI REST image providers in this runtime.",
-        }, ensure_ascii=False))
-        sys.exit(1)
-    if runtime_support["transport"] != TRANSPORT_OPENAI_REST and any(
-        getattr(args, name, None)
-        for name in ("openai_size", "quality", "background", "output_format", "output_compression", "moderation", "response_format", "timeout", "user")
-    ):
-        print(json.dumps({
-            "status": "error",
-            "error": "OpenAI-native generation options require an OpenAI REST image provider.",
-        }, ensure_ascii=False))
-        sys.exit(1)
-
-    # Determine output path (default: current working directory with model name)
+    prompt = compiled_request["prompt"]
+    aspect_ratio = (spec.get("output") or {}).get("aspect_ratio") or "auto"
     user_output = args.output
-    saved_prompt_path = _archive_prompt_for_command(
-        args,
-        prompt,
-        "generate",
-        metadata={
-            "provider": runtime_support["provider"],
-            "requested_model": requested_model_input,
-            "aspect_ratio": aspect_ratio,
-            "n": getattr(args, "n", None),
-        },
-    )
-
-    # Build model attempt list
-    if no_fallback:
-        models_to_try = [requested_model]
-    else:
-        models_to_try = _dedupe_preserve_order([requested_model] + _get_fallback_models(requested_model, runtime_support["provider"]))
+    saved_prompt_path = None
+    last_attempt_prompt = None
+    last_attempt_model = None
 
     tried = []
     last_error = None
+    started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    started_monotonic = time.monotonic()
 
     for model in models_to_try:
-        # Retry same model up to (1 + retries) times before fallback
-        for attempt in range(1 + retries):
+        model_compiled = compiled_request if model == requested_model else _compile_execution(
+            spec,
+            args,
+            runtime_support,
+            model,
+            command,
+            native_image_size, input_count=input_count, has_mask=bool(mask_path),
+        )
+        if model_compiled.get("errors"):
+            last_error = execution_contract.ExecutionContractError(
+                model_compiled["errors"][0]
+            )
+            tried.append(_attempt_preflight_record(model, last_error))
+            continue
+        model_prompt = model_compiled["prompt"]
+        provider_options = model_compiled["provider_options"]
+        last_attempt_prompt = model_prompt
+        last_attempt_model = model
+        fatal_error = False
+        server_retries_used = 0
+        quality_retries_used = 0
+        for attempt in range(1 + retries + quality_retries):
+            saved_images = []
+            provider_finished = False
             try:
-                extra_warnings = []
-                if runtime_support["provider"] == PROVIDER_CHATGPT_COMPATIBLE:
-                    image_bytes, extra_warnings, gen_error = _chatgpt_try_generate(
-                        config,
-                        model,
-                        prompt,
-                    )
-                    image_part = None
-                elif runtime_support["transport"] == TRANSPORT_OPENAI_REST:
-                    image_items, extra_warnings, gen_error = _openai_try_generate(
-                        config,
-                        model,
-                        prompt,
-                        aspect_ratio,
-                        image_size=native_image_size,
-                        openai_size=getattr(args, "openai_size", None),
-                        quality=getattr(args, "quality", None),
-                        background=getattr(args, "background", None),
-                        output_format=getattr(args, "output_format", None),
-                        output_compression=getattr(args, "output_compression", None),
-                        n=getattr(args, "n", None),
-                        moderation=getattr(args, "moderation", None),
-                        response_format=getattr(args, "response_format", None),
-                        timeout=getattr(args, "timeout", None),
-                        user=getattr(args, "user", None),
-                    )
-                    image_bytes = image_items[0] if image_items else None
-                    image_part = None
-                else:
-                    image_part, gen_error = _try_generate(
-                        client,
-                        model,
-                        prompt,
-                        aspect_ratio,
-                        image_size=native_image_size,
-                    )
-                    image_bytes = image_part.inline_data.data if image_part else None
-
+                delivery_items, extra_warnings, gen_error, response_metadata, text_parts = _call_image_provider(
+                    runtime_support, config, client, model, model_prompt, provider_options,
+                    input_path, ref_paths, mask_path,
+                )
+                response_metadata = _safe_response_metadata(spec, response_metadata)
                 if gen_error and runtime_support["provider"] == PROVIDER_CHATGPT_COMPATIBLE and extra_warnings:
                     output_path = Path(user_output) if user_output else _default_output_path("bananahub_chatgpt_url", model).with_suffix(".url.txt")
                     if output_path.suffix.lower() != ".txt":
@@ -2960,7 +3642,7 @@ def cmd_generate(args):
                         "file": str(output_path),
                         "requested_model": requested_model_input,
                         "actual_model": model,
-                        "prompt": prompt,
+                        "prompt": _display_prompt(spec, model_prompt),
                         "prompt_file": str(saved_prompt_path) if saved_prompt_path else None,
                         "warning": "Chat response contained an image reference, but BananaHub could not download it. Saved reference metadata instead.",
                         "details": extra_warnings,
@@ -2968,98 +3650,207 @@ def cmd_generate(args):
                     return
 
                 if gen_error:
-                    # Content policy / no image — not a server error, don't fallback
-                    error_payload = {
-                        "status": "error",
-                        "error": gen_error,
-                        "prompt": prompt,
-                        "prompt_file": str(saved_prompt_path) if saved_prompt_path else None,
-                        "requested_model": requested_model_input,
-                        "actual_model": model,
-                    }
-                    if extra_warnings:
-                        error_payload["details"] = extra_warnings
-                    print(json.dumps(error_payload, ensure_ascii=False))
-                    sys.exit(1)
+                    raise _ProviderResultError(
+                        gen_error,
+                        metadata=response_metadata,
+                        warnings=extra_warnings,
+                    )
 
-                # Success — resolve output path now that we know the actual model
+                # A local timeout after a successful request must never repeat the paid call.
+                provider_finished = True
                 if user_output:
                     output_path = Path(user_output)
                 else:
-                    output_path = _default_output_path("bananahub", model)
-
-                if runtime_support["provider"] == PROVIDER_CHATGPT_COMPATIBLE:
-                    image = _save_png_bytes(image_bytes, output_path, resize_dims=resize_dims)
-                    output_files = [str(output_path)]
-                elif runtime_support["transport"] == TRANSPORT_OPENAI_REST:
-                    provider_format = _provider_output_format(args)
-                    if getattr(args, "output_format", None) and not user_output:
-                        output_path = output_path.with_suffix(f".{provider_format}")
-                    saved_images = _save_image_sequence(
-                        image_items,
-                        output_path,
-                        resize_dims=resize_dims,
-                        output_format=provider_format,
+                    output_path = _default_output_path("bananahub_edit" if editing else "bananahub", model).with_suffix(
+                        _artifact_output_suffix(spec)
                     )
-                    image = saved_images[0]["image"]
-                    output_files = [str(item["path"]) for item in saved_images]
-                else:
-                    image = _save_png_bytes(image_bytes, output_path, resize_dims=resize_dims)
-                    output_files = [str(output_path)]
 
+                output_path = _ensure_delivery_output_path(
+                    output_path,
+                    model_compiled["delivery"],
+                    user_supplied=bool(user_output),
+                )
+
+                saved_images, postprocess = _save_image_sequence_with_delivery(
+                    delivery_items,
+                    output_path,
+                    resize_dims=resize_dims,
+                    output_format=_artifact_output_format(spec),
+                    output_compression=(spec.get("output") or {}).get("compression"),
+                    delivery=model_compiled["delivery"],
+                    defer_publish=True,
+                )
+                combined_warnings = (
+                    option_warnings
+                    + model_compiled.get("warnings", [])
+                    + extra_warnings
+                )
+                for operation in postprocess:
+                    combined_warnings.extend(operation.get("warnings", []))
+                evaluation = _evaluate_saved_images(saved_images, spec, model_compiled["delivery"], baseline_path=input_path)
+                failed_quality_gates = _retryable_quality_gate_ids(evaluation)
+                if failed_quality_gates and quality_retries_used < quality_retries:
+                    raise _QualityGateError(failed_quality_gates)
+                blocked = {"requested_model": requested_model_input, "actual_model": model,
+                           "models_tried": tried, "published": False}
+                if _apply_acceptance_status(args, blocked, evaluation) is not None:
+                    if blocked["status"] == "review_required":
+                        blocked["acceptance"] = _hold_for_review(saved_images, evaluation)
+                        blocked["review_files"] = [str(item["path"]) for item in saved_images]
+                    else:
+                        _discard_saved_candidates(saved_images)
+                        for item in evaluation.get("outputs", []):
+                            item["image"].pop("path", None)
+                    if spec.get("privacy_class") in {"confidential", "biometric"}:
+                        blocked = _redact_sensitive_manifest_fields(blocked)
+                    print(json.dumps(blocked, ensure_ascii=False))
+                    sys.exit(2)
+                path_mapping = _publish_saved_images(saved_images, postprocess)
+                evaluation = _remap_serialized_paths(evaluation, path_mapping)
+                image = saved_images[0]["image"]
+                output_files = [str(item["path"]) for item in saved_images]
+                saved_prompt_path, archive_warning = _archive_actual_prompt(
+                    args,
+                    model_prompt,
+                    command,
+                    metadata={
+                        "provider": runtime_support["provider"],
+                        "requested_model": requested_model_input,
+                        "actual_model": model,
+                        "aspect_ratio": aspect_ratio,
+                        "n": getattr(args, "n", None),
+                    },
+                )
+                if archive_warning:
+                    combined_warnings.append(archive_warning)
+                manifest_path, manifest_warning = _try_write_manifest(
+                    args,
+                    spec=spec,
+                    config=config,
+                    runtime_support=runtime_support,
+                    requested_model=requested_model_input,
+                    actual_model=model,
+                    compiled=model_compiled,
+                    saved_images=saved_images,
+                    started_at=started_at,
+                    started_monotonic=started_monotonic,
+                    attempts=tried + [_attempt_success_record(model, attempt)],
+                    response_metadata=response_metadata,
+                    postprocess=postprocess,
+                    evaluation=evaluation,
+                    warnings=combined_warnings,
+                )
+
+                if manifest_warning:
+                    combined_warnings.append(manifest_warning)
                 result = {
                     "status": "ok",
                     "file": output_files[0],
                     "requested_model": requested_model_input,
                     "actual_model": model,
-                    "prompt": prompt,
+                    "prompt": _display_prompt(spec, model_prompt),
                     "prompt_file": str(saved_prompt_path) if saved_prompt_path else None,
                     "aspect_ratio": aspect_ratio,
                     "image_size": f"{image.width}x{image.height}",
+                    "generation_spec_hash": generation_spec.spec_hash(spec),
+                    "delivery": model_compiled["delivery"],
                 }
+                if response_metadata:
+                    result["response_metadata"] = response_metadata
                 if len(output_files) > 1:
                     result["files"] = output_files
                     result["generated_images"] = len(output_files)
                 if requested_model_input != requested_model:
                     result["resolved_requested_model"] = requested_model
+                if capability_routed_from:
+                    result["capability_routed_from"] = capability_routed_from
                 if native_image_size:
                     result["native_image_size"] = native_image_size
                 if resize_dims:
                     result["post_resize"] = f"{resize_dims[0]}x{resize_dims[1]}"
-                combined_warnings = option_warnings + extra_warnings
                 if combined_warnings:
                     result["warnings"] = combined_warnings
+                if postprocess:
+                    result["postprocess"] = postprocess
+                if manifest_path:
+                    result["manifest"] = str(manifest_path)
                 if model != requested_model:
                     result["fallback_from"] = requested_model
                 result["fallback_chain"] = models_to_try
-                result["models_tried"] = tried + [model]
-                telemetry_result = _track_template_usage_from_args(args, event="generate_success", command="generate")
-                if telemetry_result:
-                    result["template_telemetry"] = telemetry_result
+                result["models_tried"] = tried + [_attempt_success_record(model, attempt)]
+                if editing:
+                    result.update(input=str(input_path), total_images=input_count,
+                                  ref_images=[str(path) for path in ref_paths])
+                    if mask_path:
+                        result["mask"] = str(mask_path)
+                    if text_parts:
+                        result["model_text"] = _display_prompt(spec, " ".join(text_parts))
+                result["acceptance"] = evaluation
+                if evaluation["status"] == "review_required":
+                    result["status"] = "review_required"
+                else:
+                    telemetry = _track_template_usage_from_args(args, event=f"{command}_success", command=command)
+                    if telemetry:
+                        result["template_telemetry"] = telemetry
                 print(json.dumps(result, ensure_ascii=False))
                 return
 
             except Exception as e:
+                _discard_saved_candidates(saved_images)
                 last_error = e
-                if not _is_server_error(e):
-                    tried.append({"model": model, "error": str(e)[:150]})
+                server_error = not provider_finished and _is_server_error(e)
+                delivery_error = _is_delivery_retryable_error(e)
+                if not server_error and not delivery_error:
+                    failure = _attempt_error_record(model, e, attempt)
+                    if provider_finished:
+                        failure["phase"] = "delivery"
+                    tried.append(failure)
+                    fatal_error = True
                     break
-                # Retry same model with exponential backoff
-                if attempt < retries:
-                    import time
-                    delay = 2 ** (attempt + 1)
-                    tried.append({"model": model, "error": str(e)[:150], "retry": attempt + 1, "delay_s": delay})
-                    time.sleep(delay)
-                else:
-                    tried.append({"model": model, "error": str(e)[:150]})
-        else:
-            # Inner loop completed without break — all retries exhausted, try next model
-            continue
-        # Inner loop was broken (non-server error) — stop trying
-        break
+                if delivery_error:
+                    retrying = quality_retries_used < quality_retries
+                    tried.append(
+                        _attempt_error_record(
+                            model, e, attempt, retrying=retrying, delay_s=0.0
+                        )
+                    )
+                    if retrying:
+                        quality_retries_used += 1
+                        continue
+                    fatal_error = True
+                    break
+                if server_retries_used < retries:
+                    delay = _retry_delay(e, server_retries_used)
+                    tried.append(
+                        _attempt_error_record(
+                            model, e, attempt, retrying=True, delay_s=delay
+                        )
+                    )
+                    if delay:
+                        time.sleep(delay)
+                    server_retries_used += 1
+                    continue
+                tried.append(_attempt_error_record(model, e, attempt))
+                break
+        if fatal_error:
+            break
 
     # All models failed
-    error_msg = str(last_error)
+    error_msg = str(last_error or "No compatible model completed the generation request.")
+    archive_warning = None
+    if last_attempt_prompt:
+        saved_prompt_path, archive_warning = _archive_actual_prompt(
+            args,
+            last_attempt_prompt,
+            command,
+            metadata={
+                "provider": runtime_support["provider"],
+                "requested_model": requested_model_input,
+                "actual_model": last_attempt_model,
+                "aspect_ratio": aspect_ratio,
+                "n": getattr(args, "n", None),
+            },
+        )
     hint = ""
     if "SAFETY" in error_msg.upper() or "BLOCKED" in error_msg.upper():
         hint = "Content was blocked by safety filters. Try rephrasing the prompt."
@@ -3071,24 +3862,86 @@ def cmd_generate(args):
     result = {
         "status": "error",
         "error": error_msg,
-        "prompt": prompt,
+        "prompt": _display_prompt(spec, last_attempt_prompt or prompt),
         "prompt_file": str(saved_prompt_path) if saved_prompt_path else None,
         "requested_model": requested_model_input,
         "resolved_requested_model": requested_model,
         "retries_per_model": retries,
+        "quality_retries_per_model": quality_retries,
         "fallback_chain": models_to_try,
         "models_tried": tried,
+        "error_details": _structured_exception(last_error) if last_error else None,
     }
     if native_image_size:
         result["native_image_size"] = native_image_size
     if resize_dims:
         result["post_resize"] = f"{resize_dims[0]}x{resize_dims[1]}"
-    if option_warnings:
-        result["warnings"] = option_warnings
+    terminal_warnings = list(option_warnings)
+    if archive_warning:
+        terminal_warnings.append(archive_warning)
+    if terminal_warnings:
+        result["warnings"] = terminal_warnings
     if hint:
         result["hint"] = hint
     print(json.dumps(result, ensure_ascii=False))
     sys.exit(1)
+
+
+def cmd_transparent(args):
+    """Convert a generated solid-matte asset into a validated transparent PNG."""
+    input_path = Path(args.input)
+    if not input_path.exists():
+        print(json.dumps({
+            "status": "error",
+            "error": f"Input image not found: {input_path}",
+            "error_type": "invalid_input",
+        }, ensure_ascii=False))
+        sys.exit(1)
+    output_path = Path(args.output) if args.output else input_path.with_name(
+        input_path.stem + "_transparent.png"
+    )
+    if output_path.suffix.lower() != ".png":
+        print(json.dumps({
+            "status": "error",
+            "error": "transparent output path must end in .png",
+            "error_type": "invalid_output",
+        }, ensure_ascii=False))
+        sys.exit(1)
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    source_bytes = input_path.read_bytes()
+    work_path = output_path.with_name(output_path.name + f".{uuid4().hex}.work")
+    work_path.write_bytes(source_bytes)
+    delivery = {
+        "transparency_mode": "derived-solid-key",
+        "postprocess": {
+            "operation": "remove-solid-background",
+            "matte_color": getattr(args, "matte_color", None),
+            "tolerance": getattr(args, "matte_tolerance", 24),
+            "feather": getattr(args, "matte_feather", 1.0),
+        },
+    }
+    try:
+        diagnostic = execution_contract.apply_delivery_postprocess(work_path, delivery)
+        work_path.replace(output_path)
+    except Exception as e:
+        if work_path.exists():
+            work_path.unlink()
+        print(json.dumps({
+            "status": "error",
+            "error": str(e),
+            "error_type": "background_removal_failed",
+            "error_details": _structured_exception(e),
+        }, ensure_ascii=False))
+        sys.exit(1)
+
+    print(json.dumps({
+        "status": "ok",
+        "file": str(output_path),
+        "input": str(input_path),
+        "delivery": "derived-solid-key",
+        "postprocess": diagnostic,
+    }, ensure_ascii=False))
 
 
 def main():
@@ -3107,17 +3960,17 @@ def main():
 
     # generate command
     gen_parser = subparsers.add_parser("generate", help="Generate an image from a prompt")
-    gen_parser.add_argument("prompt", help="Text prompt for image generation")
-    gen_parser.add_argument("--provider", choices=sorted(SUPPORTED_PROVIDERS), help="Provider override for this command")
+    gen_parser.add_argument("prompt", nargs="?", help="Text prompt for image generation (optional with --spec)")
+    gen_parser.add_argument("--provider", type=_normalize_provider, choices=sorted(SUPPORTED_PROVIDERS), help="Provider override for this command")
     gen_parser.add_argument("--model", "-m", help="Model ID (default depends on provider)")
     gen_parser.add_argument("--aspect", "-a", help="Aspect ratio, e.g. 1:1, 16:9, 9:16 (default: 1:1)")
-    gen_parser.add_argument("--image-size", help="Native image-size preset: 1K, 2K, or 4K")
+    gen_parser.add_argument("--image-size", help="Model-native image-size preset such as 1K, 2K, 4K or 8K where supported")
     gen_parser.add_argument("--n", type=int, help="OpenAI-native number of images to generate")
     gen_parser.add_argument("--openai-size", help="OpenAI-native size, e.g. 1024x1024 or model-supported custom size")
     gen_parser.add_argument("--quality", help="Provider-native quality preset, e.g. low/medium/high/auto")
-    gen_parser.add_argument("--background", help="Provider-native background option, e.g. transparent/opaque/auto")
-    gen_parser.add_argument("--output-format", help="Provider-native output format, e.g. png/jpeg/webp")
-    gen_parser.add_argument("--output-compression", type=int, help="Provider-native output compression when supported")
+    gen_parser.add_argument("--background", choices=sorted(generation_spec.BACKGROUND_MODES), help="Final background requirement: transparent, opaque, or auto")
+    gen_parser.add_argument("--output-format", help="Final output format (png/jpeg/webp); requested natively when supported")
+    gen_parser.add_argument("--output-compression", type=int, help="Final JPEG/WebP quality; requested natively when supported")
     gen_parser.add_argument("--moderation", help="OpenAI-native moderation mode when supported")
     gen_parser.add_argument("--response-format", choices=["url", "b64_json"], help="Legacy OpenAI Images response format override")
     gen_parser.add_argument("--timeout", type=int, help="OpenAI image request timeout in seconds")
@@ -3127,26 +3980,31 @@ def main():
     gen_parser.add_argument("--output", "-o", help="Output file path (default: current directory)")
     gen_parser.add_argument("--save-prompt", action="store_true", help=f"Save the final prompt under {DEFAULT_PROMPT_ARCHIVE_DIR}/")
     gen_parser.add_argument("--prompt-output", help="Save the final prompt to a file or directory")
-    gen_parser.add_argument("--no-fallback", action="store_true", help="Disable automatic model fallback on server errors")
-    gen_parser.add_argument("--retries", type=int, default=1, help="Retry count per model on transient server/network errors before fallback (default: 1)")
     gen_parser.add_argument("--dry-run", action="store_true", help="Resolve config/model/options without calling the provider")
+    _add_execution_contract_flags(gen_parser)
     _add_template_telemetry_flags(gen_parser)
 
     # edit command
     edit_parser = subparsers.add_parser("edit", help="Edit an existing image with a text prompt")
-    edit_parser.add_argument("prompt", help="Text prompt describing the edit")
-    edit_parser.add_argument("--input", "-i", required=True, help="Path to the source image")
-    edit_parser.add_argument("--mask", help="Optional mask image for OpenAI-native mask edits")
-    edit_parser.add_argument("--ref", "-r", nargs="+", default=[], help="Reference image paths (up to 13 additional images for style/content guidance)")
-    edit_parser.add_argument("--provider", choices=sorted(SUPPORTED_PROVIDERS), help="Provider override for this command")
+    edit_parser.add_argument("prompt", nargs="?", help="Text prompt describing the edit (optional with --spec)")
+    edit_parser.add_argument("--input", "-i", help="Path to the source image (optional with a --spec baseline)")
+    edit_parser.add_argument("--mask", help="Edit mask for a supported model (OpenAI alpha or Nano Banana 3 white region)")
+    edit_parser.add_argument("--ref", "-r", nargs="+", default=[], help="Reference image paths; limits are validated per model")
+    edit_parser.add_argument(
+        "--ref-role",
+        nargs="+",
+        choices=sorted(generation_spec.REFERENCE_ROLES - {"baseline", "mask"}),
+        help="One semantic role per --ref image, in the same order",
+    )
+    edit_parser.add_argument("--provider", type=_normalize_provider, choices=sorted(SUPPORTED_PROVIDERS), help="Provider override for this command")
     edit_parser.add_argument("--model", "-m", help="Model ID (default depends on provider)")
-    edit_parser.add_argument("--image-size", help="Native image-size preset: 1K, 2K, or 4K")
+    edit_parser.add_argument("--image-size", help="Model-native image-size preset such as 1K, 2K, 4K or 8K where supported")
     edit_parser.add_argument("--n", type=int, help="OpenAI-native number of edited images to generate")
     edit_parser.add_argument("--openai-size", help="OpenAI-native size, e.g. 1024x1024 or model-supported custom size")
     edit_parser.add_argument("--quality", help="Provider-native quality preset, e.g. low/medium/high/auto")
-    edit_parser.add_argument("--background", help="Provider-native background option, e.g. transparent/opaque/auto")
-    edit_parser.add_argument("--output-format", help="Provider-native output format, e.g. png/jpeg/webp")
-    edit_parser.add_argument("--output-compression", type=int, help="Provider-native output compression when supported")
+    edit_parser.add_argument("--background", choices=sorted(generation_spec.BACKGROUND_MODES), help="Final background requirement: transparent, opaque, or auto")
+    edit_parser.add_argument("--output-format", help="Final output format (png/jpeg/webp); requested natively when supported")
+    edit_parser.add_argument("--output-compression", type=int, help="Final JPEG/WebP quality; requested natively when supported")
     edit_parser.add_argument("--moderation", help="OpenAI-native moderation mode when supported")
     edit_parser.add_argument("--input-fidelity", help="OpenAI-native input fidelity hint when supported, e.g. high/low")
     edit_parser.add_argument("--response-format", choices=["url", "b64_json"], help="Legacy OpenAI Images response format override")
@@ -3157,18 +4015,37 @@ def main():
     edit_parser.add_argument("--output", "-o", help="Output file path (default: current directory)")
     edit_parser.add_argument("--save-prompt", action="store_true", help=f"Save the final prompt under {DEFAULT_PROMPT_ARCHIVE_DIR}/")
     edit_parser.add_argument("--prompt-output", help="Save the final prompt to a file or directory")
-    edit_parser.add_argument("--no-fallback", action="store_true", help="Disable automatic model fallback on server errors")
-    edit_parser.add_argument("--retries", type=int, default=1, help="Retry count per model on transient server/network errors before fallback (default: 1)")
     edit_parser.add_argument("--dry-run", action="store_true", help="Resolve config/model/options without calling the provider")
+    _add_execution_contract_flags(edit_parser)
     _add_template_telemetry_flags(edit_parser)
+
+    transparent_parser = subparsers.add_parser(
+        "transparent",
+        help="Remove a generated solid matte and deliver a transparent PNG",
+    )
+    transparent_parser.add_argument("--input", "-i", required=True, help="Solid-matte source image")
+    transparent_parser.add_argument("--output", "-o", help="Transparent PNG output path")
+    transparent_parser.add_argument("--matte-color", help="Known matte color; omit to estimate from the border")
+    transparent_parser.add_argument("--matte-tolerance", type=float, default=24, help="Per-channel matte tolerance (default: 24)")
+    transparent_parser.add_argument("--matte-feather", type=float, default=1.0, help="Alpha edge feather radius (default: 1.0)")
+
+    gallery_parser = subparsers.add_parser("gallery", help="Browse local sample images and prompts without an API key")
+    gallery_parser.add_argument("id", nargs="?", help="Sample ID to expand with recorded prompt and provenance")
+    gallery_parser.add_argument("--template", help="Restrict results to one bundled template")
 
     # models command
     models_parser = subparsers.add_parser("models", help="List available models")
-    models_parser.add_argument("--provider", choices=sorted(SUPPORTED_PROVIDERS), help="Provider override for this command")
+    models_parser.add_argument("--provider", type=_normalize_provider, choices=sorted(SUPPORTED_PROVIDERS), help="Provider override for this command")
+
+    models_parser.add_argument("--local", action="store_true", help="Read the local registry without credentials")
+    models_parser.add_argument("--model", help="Look up one local ID, snapshot or alias")
+    models_parser.add_argument("--requires", action="append", choices=["generate", "edit", "mask", "native_transparency"],
+                               help="Only include known support for a capability. Repeat to require several.")
+    models_parser.add_argument("--refresh", metavar="FILE_OR_HTTPS_URL", help="Validate and cache a trusted registry snapshot")
 
     # check-mode command
     check_mode_parser = subparsers.add_parser("check-mode", help="Report runtime mode and capability layers")
-    check_mode_parser.add_argument("--provider", choices=sorted(SUPPORTED_PROVIDERS), help="Provider override for this command")
+    check_mode_parser.add_argument("--provider", type=_normalize_provider, choices=sorted(SUPPORTED_PROVIDERS), help="Provider override for this command")
     check_mode_parser.add_argument("--host-imagegen", action="store_true", help="Tell BananaHub that the host has a native image generation tool")
     check_mode_parser.add_argument("--pretty", action="store_true", help="Pretty-print JSON output")
 
@@ -3178,7 +4055,7 @@ def main():
     init_parser.add_argument("--json", action="store_true", help="Print machine-readable diagnostics")
     init_parser.add_argument("--skip-test", action="store_true", help="Skip API connectivity test")
     init_parser.add_argument("--install-deps", action="store_true", help="Install missing Python dependencies for the selected provider")
-    init_parser.add_argument("--provider", choices=sorted(SUPPORTED_PROVIDERS), help="Provider to configure in wizard/non-interactive init")
+    init_parser.add_argument("--provider", type=_normalize_provider, choices=sorted(SUPPORTED_PROVIDERS), help="Provider to configure in wizard/non-interactive init")
     init_parser.add_argument("--profile", help="Named profile to create or update")
     init_parser.add_argument("--api-key", help="API key to persist; prefer --api-key-stdin for agent direct entry")
     init_parser.add_argument("--api-key-stdin", action="store_true", help="Read API key to persist from stdin")
@@ -3196,12 +4073,12 @@ def main():
     config_show_parser.set_defaults(config_handler=cmd_config_show)
 
     config_doctor_parser = config_subparsers.add_parser("doctor", help="Diagnose config and print the next setup action")
-    config_doctor_parser.add_argument("--provider", choices=sorted(SUPPORTED_PROVIDERS), help="Provider override for diagnosis")
+    config_doctor_parser.add_argument("--provider", type=_normalize_provider, choices=sorted(SUPPORTED_PROVIDERS), help="Provider override for diagnosis")
     config_doctor_parser.add_argument("--json", action="store_true", help="Print machine-readable diagnostics for agents")
     config_doctor_parser.set_defaults(config_handler=cmd_config_doctor)
 
     config_quickset_parser = config_subparsers.add_parser("quickset", help="One-command provider/profile setup")
-    config_quickset_parser.add_argument("--provider", required=True, choices=sorted(SUPPORTED_PROVIDERS), help="Provider to configure")
+    config_quickset_parser.add_argument("--provider", required=True, type=_normalize_provider, choices=sorted(SUPPORTED_PROVIDERS), help="Provider to configure")
     config_quickset_parser.add_argument("--profile", help="Named provider profile to update")
     config_quickset_parser.add_argument("--default-profile", action="store_true", help="Make this profile the default")
     config_quickset_parser.add_argument("--api-key", help="API key to persist")
@@ -3216,7 +4093,7 @@ def main():
     config_set_parser = config_subparsers.add_parser("set", help="Write ~/.config/bananahub/config.json")
     config_set_parser.add_argument(
         "--provider",
-        choices=sorted(SUPPORTED_PROVIDERS),
+        type=_normalize_provider, choices=sorted(SUPPORTED_PROVIDERS),
         help="Provider to persist",
     )
     config_set_parser.add_argument(
@@ -3267,6 +4144,14 @@ def main():
         cmd_generate(args)
     elif args.command == "edit":
         cmd_edit(args)
+    elif args.command == "transparent":
+        cmd_transparent(args)
+    elif args.command == "gallery":
+        try:
+            print(json.dumps({"status": "ok", "samples": gallery.lookup(args.id, args.template)}, ensure_ascii=False))
+        except (OSError, ValueError) as exc:
+            print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False))
+            sys.exit(1)
     elif args.command == "models":
         cmd_models(args)
     elif args.command == "check-mode":

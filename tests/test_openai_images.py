@@ -27,7 +27,9 @@ def test_build_generation_payload_maps_image_size_and_options():
         output_compression=80,
     )
 
-    assert warnings == []
+    assert warnings == [
+        "`output_compression` is omitted for gpt-image-2 unless output format is jpeg or webp."
+    ]
     assert payload == {
         "model": "gpt-image-2",
         "prompt": "a clean product photo",
@@ -35,7 +37,6 @@ def test_build_generation_payload_maps_image_size_and_options():
         "quality": "high",
         "background": "transparent",
         "output_format": "png",
-        "output_compression": 80,
     }
 
 
@@ -50,10 +51,46 @@ def test_build_generation_payload_prefers_explicit_openai_size_for_compatible_ga
     )
 
     assert payload["size"] == "1536x1024"
-    assert payload["extra_body"] == {"google": {"aspect_ratio": "16:9"}}
     assert warnings == [
-        "`--image-size 4K` is ignored for openai-compatible generation when aspect ratio is not 1:1."
+        "`--image-size 4K` is not mapped for a generic OpenAI-compatible endpoint; use --openai-size."
     ]
+    assert "extra_body" not in payload
+
+
+def test_build_generation_payload_maps_official_gpt_image_aspects():
+    wide, wide_warnings = openai_images.build_generation_payload(
+        "gpt-image-2",
+        "wide composition",
+        "3:2",
+        provider="openai",
+    )
+    tall, tall_warnings = openai_images.build_generation_payload(
+        "gpt-image-2",
+        "tall composition",
+        "2:3",
+        provider="openai",
+    )
+    compatible, compatible_warnings = openai_images.build_generation_payload(
+        "gpt-image-2",
+        "proxied wide composition",
+        "3:2",
+        provider="openai-compatible",
+    )
+    generic, generic_warnings = openai_images.build_generation_payload(
+        "vendor-image-model",
+        "vendor-specific wide composition",
+        "3:2",
+        provider="openai-compatible",
+    )
+
+    assert wide["size"] == "1536x1024"
+    assert tall["size"] == "1024x1536"
+    assert compatible["size"] == "1536x1024"
+    assert "size" not in generic
+    assert wide_warnings == []
+    assert tall_warnings == []
+    assert compatible_warnings == []
+    assert any("not injected" in warning for warning in generic_warnings)
 
 
 def test_build_generation_payload_for_gpt_image_omits_response_format_and_keeps_n():
@@ -79,6 +116,23 @@ def test_build_generation_payload_for_gpt_image_omits_response_format_and_keeps_
     }
     assert "response_format" not in payload
     assert "extra_body" not in payload
+
+
+def test_build_generation_payload_enforces_gpt_image_2_response_and_compression_rules():
+    payload, warnings = openai_images.build_generation_payload(
+        "gpt-image-2-2026-06-30",
+        "a product cutout",
+        "1:1",
+        output_format="jpeg",
+        output_compression=72,
+        response_format="b64_json",
+        provider="openai",
+    )
+
+    assert payload["output_format"] == "jpeg"
+    assert payload["output_compression"] == 72
+    assert "response_format" not in payload
+    assert warnings == ["`response_format` is omitted because gpt-image-2 does not accept it."]
 
 
 def test_try_generate_posts_to_images_generations():
@@ -121,6 +175,125 @@ def test_try_generate_posts_to_images_generations():
     assert calls[0]["payload"]["size"] == "1024x1024"
     assert "response_format" not in calls[0]["payload"]
     assert calls[0]["timeout"] == 900
+
+
+def test_try_generate_can_return_transport_and_response_metadata():
+    image_bytes = b"fake-png"
+    encoded = base64.b64encode(image_bytes).decode("ascii")
+    calls = []
+
+    def fake_http_json_request(method, url, headers, payload=None, timeout=None, return_metadata=False):
+        calls.append({"return_metadata": return_metadata})
+        response = {
+            "id": "img_response_123",
+            "created": 1770000000,
+            "usage": {"total_tokens": 321},
+            "quality": "high",
+            "size": "1024x1024",
+            "data": [{"b64_json": encoded, "revised_prompt": "A precise icon."}],
+        }
+        return response, {"status_code": 200, "request_id": "req_123", "retry_after": None}
+
+    original = openai_images.http_json_request
+    openai_images.http_json_request = fake_http_json_request
+    try:
+        result, warnings, error, metadata = openai_images.try_generate(
+            {"BANANAHUB_PROVIDER": "openai", "OPENAI_API_KEY": "test-key"},
+            "gpt-image-2",
+            "draw a precise icon",
+            "1:1",
+            openai_images.resolve_openai_endpoint_for_test,
+            return_metadata=True,
+        )
+    finally:
+        openai_images.http_json_request = original
+
+    assert result == [image_bytes]
+    assert warnings == []
+    assert error is None
+    assert calls == [{"return_metadata": True}]
+    assert metadata == {
+        "status_code": 200,
+        "request_id": "req_123",
+        "retry_after": None,
+        "id": "img_response_123",
+        "created": 1770000000,
+        "usage": {"total_tokens": 321},
+        "quality": "high",
+        "size": "1024x1024",
+        "image_count": 1,
+        "revised_prompts": ["A precise icon."],
+    }
+
+
+def test_url_download_failure_does_not_reissue_generation_and_keeps_response_metadata():
+    generation_calls = []
+    download_calls = []
+
+    def fake_http_json_request(
+        method,
+        url,
+        headers,
+        payload=None,
+        timeout=None,
+        return_metadata=False,
+    ):
+        generation_calls.append(url)
+        response = {
+            "id": "img_response_url",
+            "data": [{"url": "https://cdn.example.com/generated.png"}],
+        }
+        return response, {
+            "status_code": 200,
+            "request_id": "req_generation",
+            "retry_after": None,
+        }
+
+    def fake_http_fetch_bytes(url, timeout=None, retries=0):
+        download_calls.append(
+            {"url": url, "timeout": timeout, "retries": retries}
+        )
+        raise RuntimeError("Network error: connection reset after retries")
+
+    original_request = openai_images.http_json_request
+    original_fetch = openai_images.http_fetch_bytes
+    openai_images.http_json_request = fake_http_json_request
+    openai_images.http_fetch_bytes = fake_http_fetch_bytes
+    try:
+        images, warnings, error, metadata = openai_images.try_generate(
+            {"BANANAHUB_PROVIDER": "openai", "OPENAI_API_KEY": "test-key"},
+            "dall-e-3",
+            "draw a precise icon",
+            "1:1",
+            openai_images.resolve_openai_endpoint_for_test,
+            response_format="url",
+            return_metadata=True,
+        )
+    finally:
+        openai_images.http_json_request = original_request
+        openai_images.http_fetch_bytes = original_fetch
+
+    assert images == []
+    assert warnings == []
+    assert error == (
+        "Image 1: generated image download failed after local retries: "
+        "Network error: connection reset after retries"
+    )
+    assert generation_calls == ["https://api.openai.com/v1/images/generations"]
+    assert download_calls == [
+        {
+            "url": "https://cdn.example.com/generated.png",
+            "timeout": 120,
+            "retries": 2,
+        }
+    ]
+    assert metadata == {
+        "status_code": 200,
+        "request_id": "req_generation",
+        "retry_after": None,
+        "id": "img_response_url",
+        "image_count": 1,
+    }
 
 
 def test_try_generate_allows_timeout_override():
@@ -234,9 +407,7 @@ def test_try_generate_openai_compatible_uses_gateway_safe_defaults():
     assert calls[0]["payload"] == {
         "model": "gpt-image-2",
         "prompt": "Create a tiny cute robot sticker on a plain white background.",
-        "size": "auto",
-        "quality": "medium",
-        "output_format": "png",
+        "size": "1024x1024",
     }
     assert "response_format" not in calls[0]["payload"]
 
@@ -304,8 +475,8 @@ def test_try_generate_openai_compatible_preserves_explicit_size():
     assert warnings == []
     assert error is None
     assert calls[0]["payload"]["size"] == "1024x1024"
-    assert calls[0]["payload"]["quality"] == "medium"
-    assert calls[0]["payload"]["output_format"] == "png"
+    assert "quality" not in calls[0]["payload"]
+    assert "output_format" not in calls[0]["payload"]
     assert "response_format" not in calls[0]["payload"]
 
 
@@ -340,7 +511,7 @@ def test_try_generate_openai_compatible_preserves_explicit_quality_and_format():
     assert result == [image_bytes]
     assert warnings == []
     assert error is None
-    assert calls[0]["payload"]["size"] == "auto"
+    assert calls[0]["payload"]["size"] == "1024x1024"
     assert calls[0]["payload"]["quality"] == "high"
     assert calls[0]["payload"]["output_format"] == "webp"
     assert "response_format" not in calls[0]["payload"]
@@ -467,6 +638,75 @@ def test_try_edit_posts_multipart_with_mask_and_refs():
     assert calls[0]["timeout"] == 900
 
 
+def test_try_edit_enforces_gpt_image_2_fixed_options_and_returns_metadata():
+    image_bytes = b"edited"
+    encoded = base64.b64encode(image_bytes).decode("ascii")
+    calls = []
+
+    def fake_http_multipart_request(
+        method,
+        url,
+        headers,
+        fields,
+        files,
+        timeout=None,
+        return_metadata=False,
+    ):
+        calls.append({"fields": fields, "return_metadata": return_metadata})
+        response = {
+            "created": 1770000001,
+            "usage": {"total_tokens": 456},
+            "output_format": "png",
+            "data": [{"b64_json": encoded}],
+        }
+        return response, {"status_code": 200, "request_id": "req_edit", "retry_after": None}
+
+    original = openai_images.http_multipart_request
+    openai_images.http_multipart_request = fake_http_multipart_request
+    try:
+        result, warnings, error, metadata = openai_images.try_edit(
+            {"BANANAHUB_PROVIDER": "openai", "OPENAI_API_KEY": "test-key"},
+            "gpt-image-2",
+            "remove the background",
+            "input.png",
+            openai_images.resolve_openai_endpoint_for_test,
+            output_format="png",
+            output_compression=80,
+            input_fidelity="low",
+            response_format="b64_json",
+            return_metadata=True,
+        )
+    finally:
+        openai_images.http_multipart_request = original
+
+    assert result == [image_bytes]
+    assert error is None
+    assert warnings == [
+        "`response_format` is omitted because gpt-image-2 does not accept it.",
+        "`input_fidelity` is omitted for gpt-image-2 because the OpenAI API handles image inputs at high fidelity automatically.",
+        "`output_compression` is omitted for gpt-image-2 unless output format is jpeg or webp.",
+    ]
+    assert calls == [
+        {
+            "fields": {
+                "model": "gpt-image-2",
+                "prompt": "remove the background",
+                "output_format": "png",
+            },
+            "return_metadata": True,
+        }
+    ]
+    assert metadata == {
+        "status_code": 200,
+        "request_id": "req_edit",
+        "retry_after": None,
+        "created": 1770000001,
+        "usage": {"total_tokens": 456},
+        "output_format": "png",
+        "image_count": 1,
+    }
+
+
 def test_try_edit_single_image_uses_plain_image_field_without_response_format_by_default():
     calls = []
     image_bytes = b"edited"
@@ -535,8 +775,12 @@ openai_images.resolve_openai_endpoint_for_test = resolve_openai_endpoint_for_tes
 if __name__ == "__main__":
     test_build_generation_payload_maps_image_size_and_options()
     test_build_generation_payload_prefers_explicit_openai_size_for_compatible_gateway()
+    test_build_generation_payload_maps_official_gpt_image_aspects()
     test_build_generation_payload_for_gpt_image_omits_response_format_and_keeps_n()
+    test_build_generation_payload_enforces_gpt_image_2_response_and_compression_rules()
     test_try_generate_posts_to_images_generations()
+    test_try_generate_can_return_transport_and_response_metadata()
+    test_url_download_failure_does_not_reissue_generation_and_keeps_response_metadata()
     test_try_generate_allows_timeout_override()
     test_try_generate_prefers_call_timeout_over_env()
     test_try_generate_openai_compatible_uses_gateway_safe_defaults()
@@ -546,6 +790,7 @@ if __name__ == "__main__":
     test_try_generate_returns_multiple_images()
     test_try_generate_preserves_explicit_response_format()
     test_try_edit_posts_multipart_with_mask_and_refs()
+    test_try_edit_enforces_gpt_image_2_fixed_options_and_returns_metadata()
     test_try_edit_single_image_uses_plain_image_field_without_response_format_by_default()
     test_try_edit_preserves_explicit_response_format()
     print("ok")

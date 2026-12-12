@@ -1,31 +1,9 @@
-# OpenAI GPT Image Provider Guide
+# OpenAI Images
 
-Use this guide only after the core optimization pipeline has selected OpenAI GPT Image or a GPT Image-specific capability.
+`openai` uses the Images API. Inspect the [registry](../model-registry.json) before changing model-specific options. Use `models --local --provider openai` to see the default and alternatives. `--quality` is checked per model. Omit `--input-fidelity` when the model reports `fixed_high`.
 
-## Model Family
+- `--aspect 4:3` resolves to `1280x960` on the official flexible-size route. Use `--openai-size` for exact native pixels. A generic gateway may require explicit sizes.
+- For edits, `-i` is the base image. `--ref` adds references in order. For a mask use a same-size PNG whose transparent region marks the area to edit. Check unchanged regions after editing.
+- For transparent PNG, inspect the resolved delivery mode. The registry flags preview support where applicable. A gateway may differ from the official API.
 
-GPT Image models are OpenAI-native image models. Use provider id `openai` for official OpenAI APIs. `openai-compatible` can attempt the same Images API paths, but gateway-specific support must be verified.
-
-Canonical model ids and aliases are resolved through `references/model-registry.json`.
-
-## Prompt Preferences
-
-- Keep the same conservative core optimization rules: subject first, natural English, exact in-image text in quotes, and no SD/MJ weight syntax.
-- Be more explicit about layout, typography, spacing, and reading order for text-heavy outputs.
-- For edits, write the allowed delta and preservation constraints directly: change only the requested element and keep composition, identity, text, colors, and background unchanged unless the user says otherwise.
-- For mask edits, describe the intended content inside the masked region and avoid asking the model to reinterpret the whole image.
-- Use short, exact text strings for in-image text; ask for confirmation when the requested copy is long or unstable.
-
-## Runtime Options
-
-- Use OpenAI-native `size`, `n`, `quality`, `background`, `output_format`, `output_compression`, and `moderation` only when the selected model supports them. BananaHub exposes these as `--openai-size`, `--n`, `--quality`, `--background`, `--output-format`, `--output-compression`, and `--moderation`.
-- Do not send `response_format` by default. BananaHub only sends it when the caller explicitly passes `--response-format url` or `--response-format b64_json`, which keeps proxy responses from being forced into large base64 JSON bodies.
-- Use `--timeout <seconds>` for a single long-running request, or `BANANAHUB_IMAGE_TIMEOUT=<seconds>` when a proxy or model needs longer than the default `900` seconds.
-- Do not map Gemini `aspect_ratio` or `1K/2K/4K` presets directly to GPT Image. Convert intent through the OpenAI provider adapter.
-- OpenAI-native edit and mask edit should be routed to the OpenAI provider adapter, not the legacy Gemini `openai-compatible` path.
-- BananaHub exposes multi-image editing with `edit --input <source.png> --ref <reference...>` and mask editing through `edit --mask <mask.png>` for the OpenAI-native provider.
-- Validate image/mask file requirements in the provider adapter before calling the API.
-
-## Template Guidance
-
-Templates with materially different GPT Image behavior should define `prompt_variant: gpt-image` and provide GPT Image-specific samples. If a template is untested on GPT Image, mark quality as `untested` or omit the OpenAI model entry rather than implying support.
+`chatgpt-compatible` expects chat completions containing an image reference. The ChatGPT app and the host's built-in tool have their own controls. Use the [host path](../../SKILL.md#host-tools) for the latter.

@@ -4,6 +4,11 @@ import re
 from pathlib import Path
 from urllib.parse import urlparse, urlunparse
 
+try:
+    import model_registry
+except ImportError:
+    from scripts import model_registry
+
 SKILL_CONFIG_DIR = Path.home() / ".config" / "bananahub"
 SKILL_CONFIG_PATH = SKILL_CONFIG_DIR / "config.json"
 TELEMETRY_STATE_PATH = SKILL_CONFIG_DIR / "telemetry.json"
@@ -35,26 +40,7 @@ AUTH_MODE_API_KEY = "api_key"
 AUTH_MODE_ADC = "adc"
 SUPPORTED_AUTH_MODES = {AUTH_MODE_API_KEY, AUTH_MODE_ADC}
 
-PROVIDER_ALIASES = {
-    "google": PROVIDER_GOOGLE_AI_STUDIO,
-    "google-ai": PROVIDER_GOOGLE_AI_STUDIO,
-    "google-ai-studio": PROVIDER_GOOGLE_AI_STUDIO,
-    "ai-studio": PROVIDER_GOOGLE_AI_STUDIO,
-    "gemini-developer-api": PROVIDER_GOOGLE_AI_STUDIO,
-    "developer-api": PROVIDER_GOOGLE_AI_STUDIO,
-    "gemini-compatible": PROVIDER_GEMINI_COMPATIBLE,
-    "compatible": PROVIDER_GEMINI_COMPATIBLE,
-    "proxy": PROVIDER_GEMINI_COMPATIBLE,
-    "relay": PROVIDER_GEMINI_COMPATIBLE,
-    "custom-endpoint": PROVIDER_GEMINI_COMPATIBLE,
-    "vertex": PROVIDER_VERTEX_AI,
-    "vertex-ai": PROVIDER_VERTEX_AI,
-    "openai": PROVIDER_OPENAI,
-    "openai-official": PROVIDER_OPENAI,
-    "openai-compatible": PROVIDER_OPENAI_COMPATIBLE,
-    "chatgpt-compatible": PROVIDER_CHATGPT_COMPATIBLE,
-    "chatgpt": PROVIDER_CHATGPT_COMPATIBLE,
-}
+PROVIDER_ALIASES = dict(model_registry.active_registry()[0]["provider_aliases"])
 TRANSPORT_ALIASES = {
     "genai": TRANSPORT_GENAI,
     "gemini": TRANSPORT_GEMINI_REST,
